@@ -1,0 +1,124 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "algotrade-ai-backend"
+version = "1.0.0"
+description = "AlgoTrade AI — Production algorithmic trading platform backend"
+requires-python = ">=3.12"
+
+dependencies = [
+    # Web framework
+    "fastapi>=0.109.0",
+    "uvicorn[standard]>=0.27.0",
+    "websockets>=12.0",
+
+    # Data validation
+    "pydantic>=2.5.0",
+    "pydantic-settings>=2.1.0",
+
+    # Database
+    "sqlalchemy[asyncio]>=2.0.0",
+    "asyncpg>=0.29.0",
+    "alembic>=1.13.0",
+
+    # Caching
+    "redis[hiredis]>=5.0.0",
+
+    # HTTP clients
+    "aiohttp>=3.9.0",
+    "httpx>=0.26.0",
+
+    # Market data / brokers
+    "alpaca-py>=0.13.0",          # Official Alpaca SDK — includes streaming, trading, data
+    "coinbase-advanced-py>=1.7.0",
+
+    # AI
+    "anthropic>=0.18.0",
+
+    # NLP / sentiment
+    "transformers>=4.36.0",        # For finBERT sentiment model
+    "torch>=2.1.0",                # PyTorch (CPU build is sufficient for inference)
+
+    # Data processing
+    "numpy>=1.26.0",
+    "pandas>=2.1.0",
+    "scipy>=1.11.0",
+    "scikit-learn>=1.4.0",
+    "xgboost>=2.0.0",
+    "lightgbm>=4.0.0",
+
+    # Azure SDK
+    "azure-servicebus>=7.11.0",
+    "azure-storage-blob>=12.19.0",
+    "azure-keyvault-secrets>=4.7.0",
+    "azure-identity>=1.15.0",
+
+    # Utilities
+    "python-jose[cryptography]>=3.3.0",
+    "passlib[bcrypt]>=1.7.4",
+    "python-multipart>=0.0.6",
+    "structlog>=24.1.0",
+    "tenacity>=8.2.0",             # Retry logic
+    "pytz>=2024.1",
+    "optuna>=3.6.0",               # Bayesian hyperparameter optimization
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.21.0",
+    "pytest-cov>=4.1.0",
+    "httpx>=0.26.0",               # For FastAPI TestClient
+    "black>=23.12.0",
+    "ruff>=0.1.9",
+    "mypy>=1.8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["core*", "services*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+select = ["E", "F", "I", "N", "W", "UP"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = false
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "--cov=. --cov-report=term-missing --cov-fail-under=100"
+
+[tool.coverage.run]
+source = ["."]
+omit = [
+    "tests/*",
+    "*/__init__.py",
+    "*/migrations/*",
+    "alembic/*",
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    # Standard pragma
+    "pragma: no cover",
+    # Abstract method bodies (never executed)
+    "raise NotImplementedError",
+    "@abc.abstractmethod",
+    "@abstractmethod",
+    # Type-checking-only imports
+    "if TYPE_CHECKING:",
+    # Entry-point guards
+    "if __name__ == .__main__.:",
+    # Protocol stubs / ellipsis bodies
+    "\\.\\.\\.\\s*$",
+    # Unreachable defensive else on exhaustive enum match
+    "raise AssertionError",
+]

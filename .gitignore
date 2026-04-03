@@ -1,0 +1,67 @@
+# Secrets and environment variables — NEVER commit these
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+*.cover
+
+# Node / Angular
+node_modules/
+dist/
+.angular/
+*.js.map
+
+# Docker
+.docker/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Azure deployment artifacts
+*.publishsettings
+*.azureauth
+
+# Database
+*.sqlite3
+*.db
+postgres_data/
+redis_data/
+
+# ML models
+*.bin
+*.safetensors
+models/
+
+# Backtest artifacts (large files)
+backend/data/
+*.parquet
+*.arrow
+
+# Logs
+*.log
+logs/
