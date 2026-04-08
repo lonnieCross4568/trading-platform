@@ -26,7 +26,7 @@ Force-flat before session close:
   position is closed at market to avoid overnight holding.
 
 Session config keys:
-  session_start_time   str  "09:30"  HH:MM UTC (or exchange local — use UTC)
+  session_start_time   str  "09:30"  HH:MM in ``session_timezone`` (default ET)
   session_end_time     str  "16:00"
   session_close_buffer_bars  int  2    bars before end to start forcing flat
   opening_range_bars   int  3         first N bars define the opening range
@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from core.models.enums import OrderSide, OrderType
@@ -76,14 +76,6 @@ def _parse_hhmm(s: str) -> tuple[int, int]:
     if len(parts) != 2:
         raise ValueError(f"Expected HH:MM, got {s!r}")
     return int(parts[0]), int(parts[1])
-
-
-def _minutes_since_midnight_utc(dt: datetime) -> int:
-    """Return minutes elapsed since midnight UTC for a timezone-aware datetime."""
-    utc = dt.astimezone(timezone.utc)
-    return utc.hour * 60 + utc.minute
-
-
 class MLSignalIntraday(MLSignalBase):
     """
     ML Signal strategy for intraday timeframes (15M / 30M / 1H).
@@ -98,7 +90,7 @@ class MLSignalIntraday(MLSignalBase):
     # ── Feature registry ─────────────────────────────────────────────────
 
     def _get_feature_names(self) -> list[str]:
-        return list(_INTRADAY_FEATURE_NAMES)
+        return list(_INTRADAY_FEATURE_NAMES) + self._cross_asset_feature_names()
 
     # ── Session state ─────────────────────────────────────────────────────
 
@@ -186,19 +178,10 @@ class MLSignalIntraday(MLSignalBase):
             return []
 
         # ── Detect new session ────────────────────────────────────────────
-        session_start = self.config.get("session_start_time", "09:30")
-        session_end = self.config.get("session_end_time", "16:00")
         ts = event.timestamp
 
-        try:
-            start_h, start_m = _parse_hhmm(session_start)
-            end_h, end_m = _parse_hhmm(session_end)
-        except ValueError:
-            start_h, start_m = 9, 30
-            end_h, end_m = 16, 0
-
-        utc = ts.astimezone(timezone.utc)
-        date_str = utc.strftime("%Y-%m-%d")
+        local_time = self._coerce_utc(ts).astimezone(self._session_timezone())
+        date_str = local_time.strftime("%Y-%m-%d")
 
         if date_str != self._session_date.get(sym, ""):
             self._session_date[sym] = date_str
@@ -214,12 +197,12 @@ class MLSignalIntraday(MLSignalBase):
 
         # ── Force-flat before session close ───────────────────────────────
         close_buffer = int(self.config.get("session_close_buffer_bars", 2))
-        session_end_minutes = end_h * 60 + end_m
-        current_minutes = _minutes_since_midnight_utc(ts)
+        _, session_end_minutes = self._session_window_bounds_minutes()
+        current_minutes = local_time.hour * 60 + local_time.minute
 
         # Estimate bar duration in minutes from the interval string.
         # Fallback to 30 if the interval cannot be parsed.
-        bar_minutes = self._parse_interval_minutes(candle.interval)
+        bar_minutes = self._parse_interval_minutes(candle.interval) or 30
         bars_until_close = max(0, (session_end_minutes - current_minutes) // bar_minutes)
 
         if sym in self._open_positions and bars_until_close <= close_buffer:
@@ -302,6 +285,7 @@ class MLSignalIntraday(MLSignalBase):
         else:
             features.append(0.5)
 
+        features.extend(super()._compute_extra_features(symbol, idx, closes, highs, lows, volumes))
         return features
 
     # ── Entry confirmation layer ──────────────────────────────────────────

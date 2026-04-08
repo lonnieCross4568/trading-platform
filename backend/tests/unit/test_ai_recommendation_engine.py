@@ -179,9 +179,9 @@ class TestAnalyzeStrategy:
             content=[MagicMock(text="invalid json {{{")]
         )
         result = await engine.analyze_strategy(
-            strategy_id="new_strat",
+            strategy_id="00000000-0000-0000-0000-000000000001",
             strategy_config=STRATEGY_CONFIG,
-            user_id="user_1",
+            user_id="00000000-0000-0000-0000-000000000002",
         )
         assert result is None
 
@@ -206,9 +206,9 @@ class TestAnalyzeStrategy:
             content=[MagicMock(text=valid_response)]
         )
         result = await engine.analyze_strategy(
-            strategy_id="new_strat",
+            strategy_id="00000000-0000-0000-0000-000000000001",
             strategy_config=STRATEGY_CONFIG,
-            user_id="user_1",
+            user_id="00000000-0000-0000-0000-000000000002",
         )
         assert result is not None
         assert result.type == RecommendationType.PARAMETER_ADJUSTMENT
@@ -226,12 +226,13 @@ class TestAnalyzeStrategy:
         engine._client.messages.create.return_value = MagicMock(
             content=[MagicMock(text=valid_response)]
         )
+        strat_id = "00000000-0000-0000-0000-000000000003"
         await engine.analyze_strategy(
-            strategy_id="cooldown_test",
+            strategy_id=strat_id,
             strategy_config={**STRATEGY_CONFIG, "parameters": []},
-            user_id="user_1",
+            user_id="00000000-0000-0000-0000-000000000002",
         )
-        assert engine._is_in_cooldown("cooldown_test")
+        assert engine._is_in_cooldown(strat_id)
 
 
 class TestResponseParser:

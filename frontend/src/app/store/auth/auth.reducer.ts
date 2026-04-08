@@ -19,6 +19,10 @@ const initialState: AuthState = {
 export const authReducer = createReducer(
   initialState,
 
+  on(AuthActions.restoreSession, (state, { token }) => ({
+    ...state, token, error: null
+  })),
+
   on(AuthActions.login, AuthActions.signup, AuthActions.loadCurrentUser,
     (state) => ({ ...state, loading: true, error: null })
   ),
@@ -38,6 +42,10 @@ export const authReducer = createReducer(
   on(AuthActions.loginFailure, AuthActions.signupFailure, AuthActions.loadCurrentUserFailure,
     (state, { error }) => ({ ...state, loading: false, error })
   ),
+
+  on(AuthActions.sessionInvalid, (state, { error }) => ({
+    ...initialState, error
+  })),
 
   on(AuthActions.logout, () => initialState),
 );

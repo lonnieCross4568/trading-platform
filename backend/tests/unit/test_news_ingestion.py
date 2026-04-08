@@ -65,6 +65,9 @@ class TestImpactClassification:
         ("Company merger acquisition announced", NewsImpactType.MA),
         ("CEO buys shares insider", NewsImpactType.INSIDER),
         ("Analyst upgrade buy rating", NewsImpactType.ANALYST),
+        ("Unusual bullish options flow sweeps into AAPL calls", NewsImpactType.OPTIONS_FLOW),
+        ("Dark pool prints show large institutional buying in AAPL", NewsImpactType.DARK_POOL),
+        ("Short interest rises sharply for AAPL", NewsImpactType.SHORT_INTEREST),
         ("Company opens new office", NewsImpactType.GENERAL),
     ])
     def test_classification(self, headline, expected):
@@ -152,6 +155,56 @@ class TestDeduplication:
         # After clearing, the set should be small
         assert len(svc._seen_ids) < 10000
 
+    @pytest.mark.asyncio
+    async def test_alternative_data_item_uses_pipeline_without_scorer(self):
+        svc = NewsIngestionService()
+        svc._scorer = AsyncMock()
+        svc._extractor = AsyncMock()
+        svc._extractor.extract.return_value = []
+        svc._signal_builder = AsyncMock()
+        svc._signal_builder.update = AsyncMock()
+        svc._publish = AsyncMock()
+
+        raw = {
+            "raw_id": "opt-1",
+            "data_type": "options_flow",
+            "symbol": "AAPL",
+            "direction": "bullish",
+            "call_put_ratio": 2.5,
+            "net_premium": 1250000,
+            "published_at": TS.isoformat(),
+            "source": "unusual_whales",
+        }
+
+        await svc.process_alternative_data_item(raw)
+
+        svc._scorer.score.assert_not_called()
+        assert svc._signal_builder.update.await_count == 1
+        news_item = svc._signal_builder.update.await_args.args[1]
+        assert news_item.impact_type == NewsImpactType.OPTIONS_FLOW
+        assert news_item.sentiment_label.value == "positive"
+        assert news_item.metadata["call_put_ratio"] == 2.5
+        svc._publish.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_alternative_data_item_requires_symbol(self):
+        svc = NewsIngestionService()
+        svc._scorer = AsyncMock()
+        svc._extractor = AsyncMock()
+        svc._signal_builder = AsyncMock()
+        svc._publish = AsyncMock()
+
+        raw = {
+            "raw_id": "dp-1",
+            "data_type": "dark_pool",
+            "published_at": TS.isoformat(),
+        }
+
+        await svc.process_alternative_data_item(raw)
+
+        svc._signal_builder.update.assert_not_called()
+        svc._publish.assert_not_called()
+
 
 class TestEntityExtractor:
     @pytest.mark.asyncio
@@ -194,27 +247,32 @@ class TestSentimentSignalBuilder:
     async def test_update_creates_signal(self):
         from core.models.entities import NewsItem
         from core.models.enums import DataProvider
+        from datetime import datetime, timezone
         builder = SentimentSignalBuilder()
         news = NewsItem(
             headline="AAPL beats earnings",
             source="test",
-            published_at=TS,
+            published_at=datetime.now(timezone.utc),
             sentiment_score=0.8,
             provider=DataProvider.ALPACA,
         )
         signal = await builder.update("AAPL", news)
         assert signal.symbol == "AAPL"
         assert signal.rolling_score != 0.0
+        assert signal.score_1h != 0.0
+        assert signal.news_count_1h == 1
+        assert signal.dominant_impact_type == NewsImpactType.GENERAL
 
     @pytest.mark.asyncio
     async def test_ema_accumulates_over_multiple_updates(self):
         from core.models.entities import NewsItem
         from core.models.enums import DataProvider
+        from datetime import datetime, timezone
         builder = SentimentSignalBuilder()
         news = NewsItem(
             headline="Good news",
             source="test",
-            published_at=TS,
+            published_at=datetime.now(timezone.utc),
             sentiment_score=1.0,
             provider=DataProvider.ALPACA,
         )
@@ -249,3 +307,37 @@ class TestSentimentSignalBuilder:
         # After update, history might be empty since the item is > 24h old
         history = builder._history.get("AAPL", [])
         assert len(history) == 0
+
+    @pytest.mark.asyncio
+    async def test_recent_window_scores_and_dominant_impact_type_are_populated(self):
+        from core.models.entities import NewsItem
+        from core.models.enums import DataProvider
+
+        builder = SentimentSignalBuilder()
+        recent_ts = datetime.now(timezone.utc) - timedelta(minutes=10)
+
+        options_news = NewsItem(
+            headline="Bullish flow",
+            source="alt",
+            published_at=recent_ts,
+            sentiment_score=0.6,
+            impact_type=NewsImpactType.OPTIONS_FLOW,
+            provider=DataProvider.SYNTHETIC,
+        )
+        dark_pool_news = NewsItem(
+            headline="More bullish flow",
+            source="alt",
+            published_at=recent_ts,
+            sentiment_score=0.4,
+            impact_type=NewsImpactType.OPTIONS_FLOW,
+            provider=DataProvider.SYNTHETIC,
+        )
+        await builder.update("AAPL", options_news)
+        signal = await builder.update("AAPL", dark_pool_news)
+
+        assert signal.news_count_1h == 2
+        assert signal.news_count_24h == 2
+        assert signal.score_1h > 0
+        assert signal.score_4h >= signal.score_1h
+        assert signal.score_24h >= signal.score_4h
+        assert signal.dominant_impact_type == NewsImpactType.OPTIONS_FLOW

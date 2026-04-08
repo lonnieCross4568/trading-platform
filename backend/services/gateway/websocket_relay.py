@@ -6,6 +6,7 @@ and receive updates only for their subscribed channels.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections import defaultdict
@@ -35,9 +36,65 @@ class WebSocketRelay:
         self._redis: aioredis.Redis | None = None
         self._pubsub: aioredis.client.PubSub | None = None
         self._listener_task: asyncio.Task | None = None
+        self._stop_event = asyncio.Event()
 
     async def start(self) -> None:
-        """Start the Redis pub/sub listener."""
+        """Start the Redis pub/sub listener without blocking API startup."""
+        if self._listener_task and not self._listener_task.done():
+            return
+
+        self._stop_event = asyncio.Event()
+        self._listener_task = asyncio.create_task(self._run_forever())
+        logger.info("WebSocket relay background task scheduled")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._listener_task:
+            self._listener_task.cancel()
+            if isinstance(self._listener_task, asyncio.Task):
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._listener_task
+            self._listener_task = None
+        await self._close_pubsub()
+
+    async def _run_forever(self) -> None:
+        attempt = 0
+        while not self._stop_event.is_set():
+            try:
+                await self._connect_and_listen()
+                if self._stop_event.is_set():
+                    break
+                attempt += 1
+                delay = min(
+                    settings.ws_reconnect_base_delay_seconds * (2 ** (attempt - 1)),
+                    settings.ws_reconnect_max_delay_seconds,
+                )
+                logger.warning(
+                    "WebSocket relay listener exited unexpectedly; reconnecting in %.1fs",
+                    delay,
+                )
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                attempt += 1
+                delay = min(
+                    settings.ws_reconnect_base_delay_seconds * (2 ** (attempt - 1)),
+                    settings.ws_reconnect_max_delay_seconds,
+                )
+                logger.exception(
+                    "WebSocket relay failed to connect to Redis; retrying in %.1fs",
+                    delay,
+                )
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    continue
+
+    async def _connect_and_listen(self) -> None:
         self._redis = aioredis.from_url(
             settings.redis_url.get_secret_value(),
             decode_responses=True,
@@ -46,17 +103,19 @@ class WebSocketRelay:
 
         # Subscribe to the wildcard market data channel
         await self._pubsub.psubscribe("market.*", "portfolio.*", "risk.*", "ai.*")
-
-        self._listener_task = asyncio.create_task(self._listen())
         logger.info("WebSocket relay started, listening on Redis pub/sub")
+        try:
+            await self._listen()
+        finally:
+            await self._close_pubsub()
 
-    async def stop(self) -> None:
-        if self._listener_task:
-            self._listener_task.cancel()
+    async def _close_pubsub(self) -> None:
         if self._pubsub:
             await self._pubsub.close()
+            self._pubsub = None
         if self._redis:
             await self._redis.close()
+            self._redis = None
 
     async def register(self, websocket: WebSocket, user_id: str) -> str:
         conn_id = str(uuid4())

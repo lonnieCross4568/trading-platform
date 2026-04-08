@@ -1,9 +1,10 @@
-import { Component, Input, OnInit, inject } from '@angular/core';
+import { Component, Input, OnChanges, OnInit, SimpleChanges, inject } from '@angular/core';
 import { CommonModule, DatePipe, DecimalPipe, PercentPipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { BehaviorSubject, filter, switchMap } from 'rxjs';
 import { Store } from '@ngrx/store';
 import { AIRecommendation, RecommendationType } from '../../shared/models/ai-recommendation.model';
+import { Strategy, isShelvedStrategyType } from '../../shared/models/strategy.model';
 import {
   loadRecommendations,
   triggerAnalysis,
@@ -43,6 +44,121 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
   symbol_change: 'Symbol Change',
 };
 
+type OptimizationDateMode = 'rolling' | 'custom';
+type RollingWindowPreset = '3M' | '6M' | '1Y' | '2Y' | '3Y' | '5Y';
+type OptimizationGranularity = '5Min' | '15Min' | '30Min' | '1Hour' | '4Hour' | '1Day';
+type PreflightSeverity = 'warning' | 'danger';
+
+interface RollingWindowOption {
+  value: RollingWindowPreset;
+  label: string;
+}
+
+interface GranularityOption {
+  value: OptimizationGranularity;
+  label: string;
+}
+
+interface PreflightWarning {
+  code: string;
+  severity: PreflightSeverity;
+  message: string;
+  detail?: string;
+}
+
+interface BayesianPreflightSummary {
+  estimatedBarsPerSymbol: number | null;
+  requiredBarsPerSymbol: number;
+  warnings: PreflightWarning[];
+}
+
+interface MomentumSearchSpaceSummary {
+  universeSize: number;
+  selectedSymbolCount: number;
+  effectivePositionCap: number;
+  topQuantileMin: number;
+  topQuantileMax: number;
+  topQuantileStep: number;
+  minUniverseSizeMin: number;
+  minUniverseSizeMax: number;
+  selectedHoldings: number[];
+  selectedBasketDiffers: boolean;
+}
+
+interface OptimizationPreferences {
+  tuneSymbols: string;
+  tuneTargetWinRatePct: number | null;
+  tuneConfig: OptimizationLoopConfig;
+  tuneDateMode: OptimizationDateMode;
+  tuneRollingWindow: RollingWindowPreset;
+  bayesianSymbols: string;
+  bayesianConfig: BayesianOptimizeConfig;
+  bayesianDateMode: OptimizationDateMode;
+  bayesianRollingWindow: RollingWindowPreset;
+}
+
+const MOMENTUM_RECOMMENDED_SYMBOLS: readonly string[] = [
+  'SPY',
+  'QQQ',
+  'IWM',
+  'DIA',
+  'XLK',
+  'XLF',
+  'XLE',
+  'XLV',
+  'SMH',
+  'TLT',
+  'GLD',
+  'XLU',
+];
+
+const ROLLING_WINDOW_OPTIONS: readonly RollingWindowOption[] = [
+  { value: '3M', label: 'Last 3 months' },
+  { value: '6M', label: 'Last 6 months' },
+  { value: '1Y', label: 'Last 1 year' },
+  { value: '2Y', label: 'Last 2 years' },
+  { value: '3Y', label: 'Last 3 years' },
+  { value: '5Y', label: 'Last 5 years' },
+];
+
+const ALL_GRANULARITY_OPTIONS: readonly GranularityOption[] = [
+  { value: '5Min', label: '5 minutes' },
+  { value: '15Min', label: '15 minutes' },
+  { value: '30Min', label: '30 minutes' },
+  { value: '1Hour', label: '1 hour' },
+  { value: '4Hour', label: '4 hours' },
+  { value: '1Day', label: '1 day' },
+];
+
+const INTRADAY_GRANULARITY_OPTIONS: readonly GranularityOption[] = ALL_GRANULARITY_OPTIONS.filter(
+  (option) => option.value !== '1Day',
+);
+
+const DEFAULT_TUNE_CONFIG: OptimizationLoopConfig = {
+  startDate: '',
+  endDate: '',
+  symbols: [],
+  dataGranularity: '1Day',
+  initialCapital: 10000,
+  maxIterations: 10,
+  targetSharpe: null,
+  targetWinRate: null,
+  maxDrawdownPct: null,
+  noImprovementRounds: 3,
+};
+
+const DEFAULT_BAYESIAN_CONFIG: BayesianOptimizeConfig = {
+  startDate: '',
+  endDate: '',
+  symbols: [],
+  dataGranularity: '1Day',
+  initialCapital: 10000,
+  nTrials: 30,
+  objective: 'sharpe_ratio',
+  applyBest: true,
+  walkForwardFolds: 1,
+};
+
 @Component({
   selector: 'app-recommendations-panel',
   standalone: true,
@@ -52,59 +168,105 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
       <div class="rec-header">
         <h3 class="rec-title">AI Recommendations</h3>
         <div class="header-actions">
-          <button
-            class="btn btn-bayesian"
-            (click)="toggleBayesianForm()"
-            [disabled]="(bayesianJob$ | async)?.status === 'running'"
-            title="Bayesian optimization: uses Optuna to find optimal parameters across many backtests"
-          >◈ Bayesian Optimize</button>
-          <button
-            class="btn btn-tune"
-            (click)="toggleTuneForm()"
-            [disabled]="!!(loop$ | async)?.status && (loop$ | async)?.status === 'running'"
-            title="Self-tuning: continuously run backtests and apply AI parameter changes"
-          >⟳ Self-Tune</button>
-          <button
-            class="btn btn-analyze"
-            (click)="runAnalysis()"
-            [disabled]="(triggering$ | async) || (loading$ | async)"
-          >
-            @if (triggering$ | async) {
-              <span class="spinner"></span> Analyzing…
-            } @else {
-              ✦ Run Analysis
-            }
-          </button>
+          @if (isShelvedStrategy()) {
+            <div class="shelved-message">
+              ML Signal research is shelved. Existing history stays visible, but new analysis and optimization runs are disabled.
+            </div>
+          } @else {
+            <button
+              class="btn btn-bayesian"
+              (click)="toggleBayesianForm()"
+              [disabled]="(bayesianJob$ | async)?.status === 'running'"
+              title="Bayesian optimization: uses Optuna to find optimal parameters across many backtests"
+            >◈ Bayesian Optimize</button>
+            <button
+              class="btn btn-tune"
+              (click)="toggleTuneForm()"
+              [disabled]="!!(loop$ | async)?.status && (loop$ | async)?.status === 'running'"
+              title="Self-tuning: continuously run backtests and apply AI parameter changes"
+            >⟳ Self-Tune</button>
+            <button
+              class="btn btn-analyze"
+              (click)="runAnalysis()"
+              [disabled]="(triggering$ | async) || (loading$ | async)"
+            >
+              @if (triggering$ | async) {
+                <span class="spinner"></span> Analyzing…
+              } @else {
+                ✦ Run Analysis
+              }
+            </button>
+          }
         </div>
       </div>
 
       <!-- Self-tuning config form -->
-      @if (showTuneForm) {
+      @if (showTuneForm && !isShelvedStrategy()) {
         <div class="tune-form">
           <div class="tune-form-row">
+            <label>Date Range Mode</label>
+            <select [(ngModel)]="tuneDateMode" (ngModelChange)="handleTuneDateModeChange($event)">
+              <option value="rolling">Rolling window</option>
+              <option value="custom">Custom dates</option>
+            </select>
+          </div>
+          @if (tuneDateMode === 'rolling') {
+            <div class="tune-form-row">
+              <label>Lookback Window</label>
+              <select [(ngModel)]="tuneRollingWindow" (ngModelChange)="handleTuneWindowChange($event)">
+                @for (option of rollingWindowOptions; track option.value) {
+                  <option [value]="option.value">{{ option.label }}</option>
+                }
+              </select>
+            </div>
+          }
+          <div class="tune-form-row">
             <label>Start Date</label>
-            <input type="date" [(ngModel)]="tuneConfig.startDate" />
+            <input
+              type="date"
+              [(ngModel)]="tuneConfig.startDate"
+              (ngModelChange)="handleTuneManualDateChange()"
+              [disabled]="tuneDateMode === 'rolling'"
+            />
           </div>
           <div class="tune-form-row">
             <label>End Date</label>
-            <input type="date" [(ngModel)]="tuneConfig.endDate" />
+            <input
+              type="date"
+              [(ngModel)]="tuneConfig.endDate"
+              (ngModelChange)="handleTuneManualDateChange()"
+              [disabled]="tuneDateMode === 'rolling'"
+            />
           </div>
           <div class="tune-form-row">
             <label>Symbols (comma-separated)</label>
-            <input type="text" [(ngModel)]="tuneSymbols" placeholder="AAPL,MSFT" />
+            <input type="text" [(ngModel)]="tuneSymbols" (ngModelChange)="persistOptimizationPreferences()" placeholder="AAPL,MSFT" />
+          </div>
+          <div class="tune-form-row">
+            <label>Granularity</label>
+            <select [(ngModel)]="tuneConfig.dataGranularity" (ngModelChange)="persistOptimizationPreferences()" style="background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#e6edf3;padding:0.3rem 0.5rem;font-size:0.8125rem">
+              @for (option of optimizationGranularityOptions(); track option.value) {
+                <option [value]="option.value">{{ option.label }}</option>
+              }
+            </select>
           </div>
           <div class="tune-form-row">
             <label>Max Iterations</label>
-            <input type="number" [(ngModel)]="tuneConfig.maxIterations" min="1" max="20" />
+            <input type="number" [(ngModel)]="tuneConfig.maxIterations" (ngModelChange)="persistOptimizationPreferences()" min="1" max="20" />
           </div>
           <div class="tune-form-row">
             <label>Target Sharpe (optional)</label>
-            <input type="number" [(ngModel)]="tuneConfig.targetSharpe" placeholder="e.g. 1.5" step="0.1" />
+            <input type="number" [(ngModel)]="tuneConfig.targetSharpe" (ngModelChange)="persistOptimizationPreferences()" placeholder="e.g. 1.5" step="0.1" />
           </div>
           <div class="tune-form-row">
             <label>Target Win Rate % (optional)</label>
-            <input type="number" [(ngModel)]="tuneTargetWinRatePct" placeholder="e.g. 55" min="0" max="100" />
+            <input type="number" [(ngModel)]="tuneTargetWinRatePct" (ngModelChange)="persistOptimizationPreferences()" placeholder="e.g. 55" min="0" max="100" />
           </div>
+          @if (tuneDateMode === 'rolling') {
+            <div class="tune-form-note">
+              Dates auto-refresh from the selected lookback window each time you start an optimization run.
+            </div>
+          }
           <div class="tune-form-actions">
             <button class="btn btn-tune-start" (click)="startTuning()" [disabled]="!!(loopStarting$ | async)">
               @if (loopStarting$ | async) { <span class="spinner"></span> Starting… }
@@ -180,27 +342,137 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
       }
 
       <!-- Bayesian optimization config form -->
-      @if (showBayesianForm) {
+      @if (showBayesianForm && !isShelvedStrategy()) {
         <div class="tune-form">
           <div class="tune-form-row">
+            <label>Date Range Mode</label>
+            <select [(ngModel)]="bayesianDateMode" (ngModelChange)="handleBayesianDateModeChange($event)">
+              <option value="rolling">Rolling window</option>
+              <option value="custom">Custom dates</option>
+            </select>
+          </div>
+          @if (bayesianDateMode === 'rolling') {
+            <div class="tune-form-row">
+              <label>Lookback Window</label>
+              <select [(ngModel)]="bayesianRollingWindow" (ngModelChange)="handleBayesianWindowChange($event)">
+                @for (option of rollingWindowOptions; track option.value) {
+                  <option [value]="option.value">{{ option.label }}</option>
+                }
+              </select>
+            </div>
+          }
+          <div class="tune-form-row">
             <label>Start Date</label>
-            <input type="date" [(ngModel)]="bayesianConfig.startDate" />
+            <input
+              type="date"
+              [(ngModel)]="bayesianConfig.startDate"
+              (ngModelChange)="handleBayesianManualDateChange()"
+              [disabled]="bayesianDateMode === 'rolling'"
+            />
           </div>
           <div class="tune-form-row">
             <label>End Date</label>
-            <input type="date" [(ngModel)]="bayesianConfig.endDate" />
+            <input
+              type="date"
+              [(ngModel)]="bayesianConfig.endDate"
+              (ngModelChange)="handleBayesianManualDateChange()"
+              [disabled]="bayesianDateMode === 'rolling'"
+            />
           </div>
           <div class="tune-form-row">
             <label>Symbols (comma-separated)</label>
-            <input type="text" [(ngModel)]="bayesianSymbols" placeholder="AAPL,MSFT" />
+            <input type="text" [(ngModel)]="bayesianSymbols" (ngModelChange)="persistOptimizationPreferences()" placeholder="AAPL,MSFT" />
           </div>
           <div class="tune-form-row">
+            <label>Granularity</label>
+            <select [(ngModel)]="bayesianConfig.dataGranularity" (ngModelChange)="persistOptimizationPreferences()" style="background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#e6edf3;padding:0.3rem 0.5rem;font-size:0.8125rem">
+              @for (option of optimizationGranularityOptions(); track option.value) {
+                <option [value]="option.value">{{ option.label }}</option>
+              }
+            </select>
+          </div>
+          @if (showMomentumSetupAction()) {
+            <div class="momentum-setup-row">
+              <div>
+                <div class="momentum-setup-row__title">Momentum setup hint</div>
+                <div class="momentum-setup-row__copy">
+                  Cross-sectional momentum is healthier with a broader daily universe and a moderate trial count.
+                </div>
+              </div>
+              <button type="button" class="btn btn-dismiss momentum-setup-row__action" (click)="applyRecommendedMomentumSetup()">
+                Use Recommended Momentum Setup
+              </button>
+            </div>
+          }
+          @if (momentumSearchSpaceSummary(); as momentumSummary) {
+            <div class="preflight-card" style="background:rgba(126,226,168,0.06);border-color:rgba(126,226,168,0.18);display:flex;flex-direction:column;gap:.55rem">
+              <div style="color:#7ee2a8;font-size:.72rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase">Backend Search Space</div>
+              <div style="color:#e6edf3;font-size:.83rem;font-weight:600;line-height:1.4">Momentum parameters are now discrete and position-aware.</div>
+              <div style="color:#9fb3c8;font-size:.78rem;line-height:1.5">
+                Based on the active version, the optimizer sees a {{ momentumSummary.universeSize }}-symbol universe and an effective cap of {{ momentumSummary.effectivePositionCap }} open position{{ momentumSummary.effectivePositionCap === 1 ? '' : 's' }}.
+              </div>
+              <div style="display:grid;gap:.45rem;grid-template-columns:repeat(auto-fit, minmax(210px, 1fr))">
+                <div style="background:rgba(13,17,23,0.45);border:1px solid rgba(48,54,61,0.8);border-radius:5px;display:flex;flex-direction:column;gap:.15rem;padding:.55rem .65rem">
+                  <span style="color:#8b949e;font-size:.7rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase"><code>top_quantile</code></span>
+                  <span style="color:#e6edf3;font-size:.8rem;line-height:1.45">
+                    {{ formatMomentumPercent(momentumSummary.topQuantileMin) }}
+                    to
+                    {{ formatMomentumPercent(momentumSummary.topQuantileMax) }}
+                    in {{ formatMomentumPercent(momentumSummary.topQuantileStep) }} steps
+                  </span>
+                </div>
+                <div style="background:rgba(13,17,23,0.45);border:1px solid rgba(48,54,61,0.8);border-radius:5px;display:flex;flex-direction:column;gap:.15rem;padding:.55rem .65rem">
+                  <span style="color:#8b949e;font-size:.7rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase">Effective holdings</span>
+                  <span style="color:#e6edf3;font-size:.8rem;line-height:1.45">{{ formatHoldingsOptions(momentumSummary.selectedHoldings) }}</span>
+                </div>
+                <div style="background:rgba(13,17,23,0.45);border:1px solid rgba(48,54,61,0.8);border-radius:5px;display:flex;flex-direction:column;gap:.15rem;padding:.55rem .65rem">
+                  <span style="color:#8b949e;font-size:.7rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase"><code>risk.maxOpenPositions</code></span>
+                  <span style="color:#e6edf3;font-size:.8rem;line-height:1.45">1 to {{ momentumSummary.effectivePositionCap }}</span>
+                </div>
+                <div style="background:rgba(13,17,23,0.45);border:1px solid rgba(48,54,61,0.8);border-radius:5px;display:flex;flex-direction:column;gap:.15rem;padding:.55rem .65rem">
+                  <span style="color:#8b949e;font-size:.7rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase"><code>min_universe_size</code></span>
+                  <span style="color:#e6edf3;font-size:.8rem;line-height:1.45">{{ momentumSummary.minUniverseSizeMin }} to {{ momentumSummary.minUniverseSizeMax }}</span>
+                </div>
+                <div style="background:rgba(13,17,23,0.45);border:1px solid rgba(48,54,61,0.8);border-radius:5px;display:flex;flex-direction:column;gap:.15rem;padding:.55rem .65rem">
+                  <span style="color:#8b949e;font-size:.7rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase"><code>lookback_months</code></span>
+                  <span style="color:#e6edf3;font-size:.8rem;line-height:1.45">3 to 12 months</span>
+                </div>
+                <div style="background:rgba(13,17,23,0.45);border:1px solid rgba(48,54,61,0.8);border-radius:5px;display:flex;flex-direction:column;gap:.15rem;padding:.55rem .65rem">
+                  <span style="color:#8b949e;font-size:.7rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase"><code>skip_recent_months</code></span>
+                  <span style="color:#e6edf3;font-size:.8rem;line-height:1.45">0 to 2 months</span>
+                </div>
+                <div style="background:rgba(13,17,23,0.45);border:1px solid rgba(48,54,61,0.8);border-radius:5px;display:flex;flex-direction:column;gap:.15rem;padding:.55rem .65rem">
+                  <span style="color:#8b949e;font-size:.7rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase"><code>position_size_pct</code></span>
+                  <span style="color:#e6edf3;font-size:.8rem;line-height:1.45">5% to 25%</span>
+                </div>
+              </div>
+              @if (momentumSummary.selectedBasketDiffers) {
+                <div style="border-top:1px solid rgba(126,226,168,0.12);color:#9fb3c8;font-size:.78rem;line-height:1.5;margin-top:.1rem;padding-top:.55rem">
+                  The optimization form currently has {{ momentumSummary.selectedSymbolCount }} symbol{{ momentumSummary.selectedSymbolCount === 1 ? '' : 's' }}, but these bounds are derived from the active strategy version's {{ momentumSummary.universeSize }}-symbol universe.
+                </div>
+              }
+            </div>
+          }
+          @if (showIntradayMlSetupAction()) {
+            <div class="momentum-setup-row">
+              <div>
+                <div class="momentum-setup-row__title">Intraday ML setup hint</div>
+                <div class="momentum-setup-row__copy">
+                  This strategy family expects intraday bars and gets very expensive when you add long windows, daily bars, or multiple folds.
+                </div>
+              </div>
+              <button type="button" class="btn btn-dismiss momentum-setup-row__action" (click)="applyRecommendedIntradayMlSetup()">
+                Use Recommended ML Setup
+              </button>
+            </div>
+          }
+          <div class="tune-form-row">
             <label>Trials</label>
-            <input type="number" [(ngModel)]="bayesianConfig.nTrials" min="5" max="100" />
+            <input type="number" [(ngModel)]="bayesianConfig.nTrials" (ngModelChange)="persistOptimizationPreferences()" min="5" max="100" />
           </div>
           <div class="tune-form-row">
             <label>Objective</label>
-            <select [(ngModel)]="bayesianConfig.objective" style="background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#e6edf3;padding:0.3rem 0.5rem;font-size:0.8125rem">
+            <select [(ngModel)]="bayesianConfig.objective" (ngModelChange)="persistOptimizationPreferences()" style="background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#e6edf3;padding:0.3rem 0.5rem;font-size:0.8125rem">
               <option value="sharpe_ratio">Sharpe Ratio</option>
               <option value="sortino_ratio">Sortino Ratio</option>
               <option value="calmar_ratio">Calmar Ratio (penalizes drawdown)</option>
@@ -209,7 +481,7 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
           </div>
           <div class="tune-form-row">
             <label>Walk-forward folds</label>
-            <select [(ngModel)]="bayesianConfig.walkForwardFolds" style="background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#e6edf3;padding:0.3rem 0.5rem;font-size:0.8125rem">
+            <select [(ngModel)]="bayesianConfig.walkForwardFolds" (ngModelChange)="persistOptimizationPreferences()" style="background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#e6edf3;padding:0.3rem 0.5rem;font-size:0.8125rem">
               <option [ngValue]="1">1 — full period (faster)</option>
               <option [ngValue]="2">2 — two folds</option>
               <option [ngValue]="3">3 — three folds (recommended)</option>
@@ -218,8 +490,56 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
           </div>
           <div class="tune-form-row">
             <label>Apply best params</label>
-            <input type="checkbox" [(ngModel)]="bayesianConfig.applyBest" style="width:auto" />
+            <input type="checkbox" [(ngModel)]="bayesianConfig.applyBest" (ngModelChange)="persistOptimizationPreferences()" style="width:auto" />
           </div>
+          @if (bayesianPreflight(); as preflight) {
+            <div class="preflight-card">
+              <div style="color:#e6edf3;font-size:.75rem;font-weight:700;margin-bottom:.35rem;text-transform:uppercase">Run Check</div>
+              <div style="color:#9fb3c8;font-size:.78rem;line-height:1.5">
+                Estimated
+                @if (preflight.estimatedBarsPerSymbol != null) {
+                  ~{{ preflight.estimatedBarsPerSymbol | number:'1.0-0' }}
+                } @else {
+                  unknown
+                }
+                bars per symbol at {{ bayesianConfig.dataGranularity }}.
+                @if (preflight.requiredBarsPerSymbol > 0) {
+                  {{ preflight.requiredBarsPerSymbol | number:'1.0-0' }}+ bars per symbol are typically needed for {{ bayesianConfig.walkForwardFolds }} walk-forward folds.
+                }
+              </div>
+              @if (preflight.warnings.length === 0) {
+                <div style="color:#7ee2a8;font-size:.78rem;line-height:1.5;margin-top:.45rem">
+                  This setup looks healthy enough to run with the selected fold count.
+                </div>
+              } @else {
+                <div class="preflight-warnings">
+                  @for (warning of preflight.warnings; track warning.code) {
+                    <div class="preflight-warning" [class.is-danger]="warning.severity === 'danger'">
+                      <strong>{{ warning.severity === 'danger' ? 'Attention:' : 'Heads up:' }}</strong>
+                      {{ warning.message }}
+                      @if (warning.detail) {
+                        <div style="color:#d7dee6;margin-top:.2rem">{{ warning.detail }}</div>
+                      }
+                    </div>
+                  }
+                </div>
+              }
+              @if (showMomentumSetupAction()) {
+                <button
+                  type="button"
+                  class="btn btn-dismiss preflight-action"
+                  (click)="applyRecommendedMomentumSetup()"
+                >
+                  Use recommended momentum setup
+                </button>
+              }
+            </div>
+          }
+          @if (bayesianDateMode === 'rolling') {
+            <div class="tune-form-note">
+              Dates auto-refresh from the selected lookback window each time you start Bayesian optimization.
+            </div>
+          }
           <div class="tune-form-actions">
             <button class="btn btn-bayesian" (click)="startBayesian()" [disabled]="!!(bayesianStarting$ | async)">
               @if (bayesianStarting$ | async) { <span class="spinner"></span> Starting… }
@@ -246,6 +566,20 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
           <div class="loop-progress-track">
             <div class="loop-progress-fill" [style.width.%]="(bj.trialsDone / bj.nTrials) * 100"></div>
           </div>
+
+          @if (bj.status === 'failed' && bj.error) {
+            <div class="rec-error">
+              <strong>{{ formatBayesianFailureHeadline(bj.error) }}</strong>
+              <div class="failure-detail">{{ formatBayesianFailureDetail(bj.error) }}</div>
+              @if (robustnessSummary(bj.validationMetrics); as robustness) {
+                <div class="failure-metrics">
+                  Robustness ratio {{ robustness.ratio | number:'1.3-3' }}
+                  vs required {{ robustness.threshold | number:'1.3-3' }}
+                  · median neighbor Sharpe {{ robustness.neighborMedianSharpe | number:'1.3-3' }}
+                </div>
+              }
+            </div>
+          }
 
           @if (bj.status === 'completed' && objectKeys(bj.bestParams).length > 0) {
             <div class="bayes-results">
@@ -391,11 +725,13 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
                 </div>
               }
 
-              @if (rec.status === 'pending') {
+              @if (rec.status === 'pending' && !isShelvedStrategy()) {
                 <div class="rec-actions">
                   <button class="btn btn-apply" (click)="approve(rec.id)">Apply</button>
                   <button class="btn btn-dismiss" (click)="dismiss(rec)">Dismiss</button>
                 </div>
+              } @else if (rec.status === 'pending' && isShelvedStrategy()) {
+                <div class="rec-readonly-note">Read only while this strategy family is shelved.</div>
               }
             </div>
           }
@@ -440,6 +776,18 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
       background: rgba(248,81,73,0.1); border: 1px solid rgba(248,81,73,0.3);
       border-radius: 6px; color: #f85149; font-size: 0.8125rem;
       padding: 0.625rem 0.875rem; margin-bottom: 0.875rem;
+    }
+    .failure-detail {
+      color: #f0b7b3;
+      line-height: 1.5;
+      margin-top: 0.35rem;
+    }
+    .failure-metrics {
+      color: #ffd7d3;
+      font-family: monospace;
+      font-size: 0.75rem;
+      line-height: 1.5;
+      margin-top: 0.45rem;
     }
 
     /* Empty */
@@ -516,6 +864,12 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
 
     /* Actions */
     .rec-actions { display: flex; gap: 0.5rem; }
+    .rec-readonly-note {
+      color: #9fb3c8;
+      font-size: 0.78rem;
+      line-height: 1.5;
+      margin-top: 0.4rem;
+    }
 
     /* Spinner */
     .spinner {
@@ -527,6 +881,16 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
 
     /* Header actions */
     .header-actions { display: flex; gap: 0.5rem; align-items: center; }
+    .shelved-message {
+      background: rgba(210,153,34,0.1);
+      border: 1px solid rgba(210,153,34,0.24);
+      border-radius: 6px;
+      color: #f3d49d;
+      font-size: 0.78rem;
+      line-height: 1.5;
+      max-width: 28rem;
+      padding: 0.55rem 0.75rem;
+    }
     .btn-tune {
       background: #1a2332; border: 1px solid #30363d; color: #58a6ff;
       &:hover:not(:disabled) { border-color: #58a6ff; background: #1f2d3d; }
@@ -544,13 +908,56 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
     .tune-form-row {
       display: flex; align-items: center; gap: 0.75rem;
       label { color: #8b949e; font-size: 0.8125rem; min-width: 160px; }
-      input {
+      input,
+      select {
         background: #0d1117; border: 1px solid #30363d; border-radius: 4px;
         color: #e6edf3; font-size: 0.8125rem; padding: 0.3rem 0.5rem;
         flex: 1;
         &:focus { outline: none; border-color: #58a6ff; }
+        &:disabled { opacity: 0.65; cursor: not-allowed; }
       }
     }
+    .tune-form-note {
+      color: #6e7681;
+      font-size: 0.75rem;
+      line-height: 1.5;
+      margin-top: -0.125rem;
+      padding-left: calc(160px + 0.75rem);
+    }
+    .momentum-setup-row {
+      align-items: center;
+      background: rgba(31,111,235,0.08);
+      border: 1px solid rgba(88,166,255,0.22);
+      border-radius: 6px;
+      color: #c9d1d9;
+      display: flex;
+      gap: 0.75rem;
+      justify-content: space-between;
+      margin-top: -0.125rem;
+      padding: 0.75rem 0.875rem;
+    }
+    .momentum-setup-row__title {
+      color: #e6edf3;
+      font-size: 0.75rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .momentum-setup-row__copy {
+      color: #9fb3c8;
+      font-size: 0.78rem;
+      line-height: 1.5;
+      margin-top: 0.2rem;
+    }
+    .momentum-setup-row__action,
+    .preflight-action {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+    .preflight-card { background: rgba(88,166,255,.08); border: 1px solid rgba(88,166,255,.22); border-radius: 6px; color: #c9d1d9; margin-top: .25rem; padding: .75rem .875rem; }
+    .preflight-warnings { display: flex; flex-direction: column; gap: .4rem; margin-top: .55rem; }
+    .preflight-warning { background: rgba(210,153,34,.08); border: 1px solid rgba(210,153,34,.2); border-radius: 5px; color: #f3d49d; font-size: .78rem; line-height: 1.5; padding: .55rem .65rem; }
+    .preflight-warning.is-danger { background: rgba(248,81,73,.08); border-color: rgba(248,81,73,.24); color: #f7c0bc; }
     .tune-form-actions { display: flex; gap: 0.5rem; margin-top: 0.25rem; }
     .btn-tune-start {
       background: #1f6feb; color: #fff;
@@ -657,8 +1064,9 @@ const TYPE_LABELS: Record<RecommendationType, string> = {
     }
   `],
 })
-export class RecommendationsPanelComponent implements OnInit {
+export class RecommendationsPanelComponent implements OnInit, OnChanges {
   @Input() strategyId!: string;
+  @Input() strategy: Strategy | null = null;
   private readonly store = inject(Store);
 
   private readonly strategyId$ = new BehaviorSubject<string>('');
@@ -679,48 +1087,30 @@ export class RecommendationsPanelComponent implements OnInit {
   readonly bayesianApplying$ = this.store.select(selectBayesianApplying);
   readonly bayesianApplied$ = this.store.select(selectBayesianApplied);
   readonly bayesianParsing$ = this.store.select(selectBayesianParsing);
+  readonly rollingWindowOptions = ROLLING_WINDOW_OPTIONS;
 
   showTuneForm = false;
   showBayesianForm = false;
+  tuneDateMode: OptimizationDateMode = 'rolling';
+  tuneRollingWindow: RollingWindowPreset = '2Y';
   bayesianSymbols = '';
-  bayesianConfig: BayesianOptimizeConfig = {
-    startDate: '',
-    endDate: '',
-    symbols: [],
-    dataGranularity: '1Day',
-    initialCapital: 10000,
-    nTrials: 30,
-    objective: 'sharpe_ratio',
-    applyBest: true,
-    walkForwardFolds: 1,
-  };
+  bayesianDateMode: OptimizationDateMode = 'rolling';
+  bayesianRollingWindow: RollingWindowPreset = '2Y';
+  bayesianConfig: BayesianOptimizeConfig = { ...DEFAULT_BAYESIAN_CONFIG };
   tuneSymbols = '';
   tuneTargetWinRatePct: number | null = null;
-  tuneConfig: OptimizationLoopConfig = {
-    startDate: '',
-    endDate: '',
-    symbols: [],
-    dataGranularity: '1Day',
-    initialCapital: 10000,
-    maxIterations: 10,
-    targetSharpe: null,
-    targetWinRate: null,
-    maxDrawdownPct: null,
-    noImprovementRounds: 3,
-  };
+  tuneConfig: OptimizationLoopConfig = { ...DEFAULT_TUNE_CONFIG };
 
   ngOnInit(): void {
-    // Default dates: last 2 years
-    const end = new Date();
-    const start = new Date(end);
-    start.setFullYear(start.getFullYear() - 2);
-    this.tuneConfig.endDate = end.toISOString().slice(0, 10);
-    this.tuneConfig.startDate = start.toISOString().slice(0, 10);
-    this.bayesianConfig.endDate = this.tuneConfig.endDate;
-    this.bayesianConfig.startDate = this.tuneConfig.startDate;
+    if (this.strategyId$.value !== this.strategyId) {
+      this.loadStrategyContext();
+    }
+  }
 
-    this.strategyId$.next(this.strategyId);
-    this.store.dispatch(loadRecommendations({ strategyId: this.strategyId }));
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['strategyId'] || changes['strategy']) {
+      this.loadStrategyContext();
+    }
   }
 
   typeLabel(type: RecommendationType): string {
@@ -728,6 +1118,9 @@ export class RecommendationsPanelComponent implements OnInit {
   }
 
   runAnalysis(): void {
+    if (this.isShelvedStrategy()) {
+      return;
+    }
     this.store.dispatch(triggerAnalysis({ strategyId: this.strategyId }));
   }
 
@@ -736,15 +1129,26 @@ export class RecommendationsPanelComponent implements OnInit {
   }
 
   dismiss(rec: AIRecommendation): void {
+    if (this.isShelvedStrategy()) {
+      return;
+    }
     const reason = prompt('Reason for dismissal (optional):') ?? '';
     this.store.dispatch(rejectRecommendation({ recId: rec.id, reason }));
   }
 
   toggleTuneForm(): void {
+    if (this.isShelvedStrategy()) {
+      return;
+    }
     this.showTuneForm = !this.showTuneForm;
+    this.persistOptimizationPreferences();
   }
 
   startTuning(): void {
+    if (this.isShelvedStrategy()) {
+      return;
+    }
+    this.syncRollingDates('tune');
     const symbols = this.tuneSymbols.split(',').map((s) => s.trim()).filter(Boolean);
     if (!symbols.length) { alert('Enter at least one symbol'); return; }
     const config: OptimizationLoopConfig = {
@@ -752,6 +1156,7 @@ export class RecommendationsPanelComponent implements OnInit {
       symbols,
       targetWinRate: this.tuneTargetWinRatePct != null ? this.tuneTargetWinRatePct / 100 : null,
     };
+    this.persistOptimizationPreferences();
     this.store.dispatch(startOptimizationLoop({ strategyId: this.strategyId, config }));
     this.showTuneForm = false;
   }
@@ -772,13 +1177,139 @@ export class RecommendationsPanelComponent implements OnInit {
   }
 
   toggleBayesianForm(): void {
+    if (this.isShelvedStrategy()) {
+      return;
+    }
     this.showBayesianForm = !this.showBayesianForm;
+    this.persistOptimizationPreferences();
+  }
+
+  optimizationGranularityOptions(): readonly GranularityOption[] {
+    return this.isIntradayMlStrategy()
+      ? INTRADAY_GRANULARITY_OPTIONS
+      : ALL_GRANULARITY_OPTIONS;
+  }
+
+  showMomentumSetupAction(): boolean {
+    if (this.strategy?.type !== 'momentum' || this.strategyAssetClass() !== 'equity') {
+      return false;
+    }
+
+    const symbolCount = this.parseSymbols(this.bayesianSymbols).length;
+    return symbolCount < 8 || this.bayesianConfig.nTrials > 30;
+  }
+
+  showIntradayMlSetupAction(): boolean {
+    if (!this.isIntradayMlStrategy()) {
+      return false;
+    }
+
+    const preferredGranularity = this.defaultDataGranularity();
+    return (
+      this.bayesianConfig.dataGranularity !== preferredGranularity ||
+      this.bayesianConfig.walkForwardFolds > 1 ||
+      this.bayesianConfig.nTrials > this.defaultBayesianTrials()
+    );
+  }
+
+  momentumSearchSpaceSummary(): MomentumSearchSpaceSummary | null {
+    if (this.strategy?.type !== 'momentum') {
+      return null;
+    }
+
+    const strategyConfig = this.strategy.config as {
+      universe?: { symbols?: string[]; maxConcurrentSymbols?: number };
+      risk?: { maxOpenPositions?: number };
+    } | undefined;
+    const configuredSymbols = Array.isArray(strategyConfig?.universe?.symbols)
+      ? strategyConfig.universe.symbols.map((symbol) => String(symbol).trim()).filter(Boolean)
+      : [];
+    const configuredUniverseSize = configuredSymbols.length > 0 ? configuredSymbols.length : 6;
+    const configuredUniverseCap = this.positiveInt(strategyConfig?.universe?.maxConcurrentSymbols);
+    const configuredRiskCap = this.positiveInt(strategyConfig?.risk?.maxOpenPositions);
+    const effectivePositionCap = Math.max(
+      1,
+      Math.min(
+        configuredUniverseSize,
+        configuredUniverseCap ?? configuredUniverseSize,
+        configuredRiskCap ?? configuredUniverseSize,
+      ),
+    );
+    const topQuantileStep = 1 / configuredUniverseSize;
+    const selectedHoldings = Array.from({ length: effectivePositionCap }, (_, index) => index + 1);
+    const selectedSymbolCount = this.parseSymbols(this.bayesianSymbols).length;
+
+    return {
+      universeSize: configuredUniverseSize,
+      selectedSymbolCount,
+      effectivePositionCap,
+      topQuantileMin: topQuantileStep,
+      topQuantileMax: effectivePositionCap / configuredUniverseSize,
+      topQuantileStep,
+      minUniverseSizeMin: Math.min(2, configuredUniverseSize),
+      minUniverseSizeMax: configuredUniverseSize,
+      selectedHoldings,
+      selectedBasketDiffers: selectedSymbolCount > 0 && selectedSymbolCount !== configuredUniverseSize,
+    };
+  }
+
+  applyRecommendedMomentumSetup(): void {
+    if (this.strategy?.type !== 'momentum') {
+      return;
+    }
+
+    this.bayesianSymbols = MOMENTUM_RECOMMENDED_SYMBOLS.join(', ');
+    this.bayesianDateMode = 'rolling';
+    this.bayesianRollingWindow = '5Y';
+    this.bayesianConfig = {
+      ...this.bayesianConfig,
+      nTrials: 20,
+      objective: 'sharpe_ratio',
+      walkForwardFolds: 1,
+      dataGranularity: '1Day',
+    };
+    this.applyRollingWindow('bayesian', this.bayesianRollingWindow, false);
+    this.persistOptimizationPreferences();
+  }
+
+  applyRecommendedIntradayMlSetup(): void {
+    if (!this.isIntradayMlStrategy()) {
+      return;
+    }
+
+    this.bayesianSymbols = this.defaultSymbols();
+    this.bayesianDateMode = 'rolling';
+    this.bayesianRollingWindow = this.defaultRollingWindow();
+    this.bayesianConfig = {
+      ...this.bayesianConfig,
+      nTrials: this.defaultBayesianTrials(),
+      objective: 'sharpe_ratio',
+      walkForwardFolds: 1,
+      dataGranularity: this.defaultDataGranularity(),
+    };
+    this.applyRollingWindow('bayesian', this.bayesianRollingWindow, false);
+    this.persistOptimizationPreferences();
   }
 
   startBayesian(): void {
+    if (this.isShelvedStrategy()) {
+      return;
+    }
+    this.syncRollingDates('bayesian');
     const symbols = this.bayesianSymbols.split(',').map((s) => s.trim()).filter(Boolean);
     if (!symbols.length) { alert('Enter at least one symbol'); return; }
+    const preflight = this.bayesianPreflight();
+    const blockingWarnings = preflight.warnings.filter((warning) => warning.severity === 'danger');
+    if (blockingWarnings.length > 0) {
+      const confirmed = confirm(
+        `This optimization setup looks thin and may fail validation:\n\n- ${blockingWarnings.map((warning) => warning.message).join('\n- ')}\n\nContinue anyway?`,
+      );
+      if (!confirmed) {
+        return;
+      }
+    }
     const config: BayesianOptimizeConfig = { ...this.bayesianConfig, symbols };
+    this.persistOptimizationPreferences();
     this.store.dispatch(startBayesianOptimization({ strategyId: this.strategyId, config }));
     this.showBayesianForm = false;
   }
@@ -800,5 +1331,671 @@ export class RecommendationsPanelComponent implements OnInit {
 
   sortedImportances(imp: Record<string, number>): [string, number][] {
     return Object.entries(imp).sort((a, b) => b[1] - a[1]);
+  }
+
+  formatBayesianFailureHeadline(error: string): string {
+    if (error.includes('Parameter robustness validation failed')) {
+      return 'No robust parameter set passed validation';
+    }
+
+    if (error.includes('Walk-forward validation failed')) {
+      return 'Walk-forward validation failed';
+    }
+
+    return 'Bayesian optimization failed';
+  }
+
+  formatBayesianFailureDetail(error: string): string {
+    if (error.includes('Parameter robustness validation failed')) {
+      return 'The optimizer found a promising candidate, but small parameter shifts broke down in validation. That usually means the result is too fragile for this symbol mix or date window.';
+    }
+
+    if (error.includes('Walk-forward validation failed')) {
+      return 'The best in-sample result did not hold up on the walk-forward validation split. Try a shorter lookback, fewer folds, or a more liquid symbol set.';
+    }
+
+    return error;
+  }
+
+  robustnessSummary(
+    metrics: Record<string, number> | null | undefined,
+  ): { ratio: number; threshold: number; neighborMedianSharpe: number } | null {
+    if (!metrics) {
+      return null;
+    }
+
+    const ratio = metrics['parameter_robustness_neighbor_ratio'];
+    const threshold = metrics['parameter_robustness_threshold'];
+    const neighborMedianSharpe = metrics['parameter_robustness_neighbor_median_sharpe'];
+
+    if (
+      typeof ratio !== 'number' ||
+      typeof threshold !== 'number' ||
+      typeof neighborMedianSharpe !== 'number'
+    ) {
+      return null;
+    }
+
+    return {
+      ratio,
+      threshold,
+      neighborMedianSharpe,
+    };
+  }
+
+  bayesianPreflight(): BayesianPreflightSummary {
+    const warnings: PreflightWarning[] = [];
+    const startDate = this.bayesianConfig.startDate;
+    const endDate = this.bayesianConfig.endDate;
+    const estimatedBarsPerSymbol = this.estimateBarsPerSymbol(
+      startDate,
+      endDate,
+      this.bayesianConfig.dataGranularity,
+    );
+    const requiredBarsPerSymbol = this.bayesianConfig.walkForwardFolds > 1
+      ? 100 * (this.bayesianConfig.walkForwardFolds + 1)
+      : 0;
+    const selectedSymbols = this.parseSymbols(this.bayesianSymbols);
+
+    if (!startDate || !endDate) {
+      warnings.push({
+        code: 'missing-dates',
+        severity: 'danger',
+        message: 'Choose a valid start and end date before launching optimization.',
+      });
+    } else if (new Date(`${startDate}T00:00:00`).getTime() > new Date(`${endDate}T00:00:00`).getTime()) {
+      warnings.push({
+        code: 'date-order',
+        severity: 'danger',
+        message: 'Start date is after the end date.',
+      });
+    }
+
+    if (estimatedBarsPerSymbol != null && requiredBarsPerSymbol > 0 && estimatedBarsPerSymbol < requiredBarsPerSymbol) {
+      warnings.push({
+        code: 'walk-forward-thin',
+        severity: 'danger',
+        message: `${this.bayesianConfig.walkForwardFolds} walk-forward folds will likely be too thin for this window.`,
+        detail: `The backend usually needs at least ${requiredBarsPerSymbol} bars per symbol here, and this setup estimates about ${estimatedBarsPerSymbol}.`,
+      });
+    } else if (
+      estimatedBarsPerSymbol != null &&
+      requiredBarsPerSymbol > 0 &&
+      estimatedBarsPerSymbol < Math.ceil(requiredBarsPerSymbol * 1.3)
+    ) {
+      warnings.push({
+        code: 'walk-forward-tight',
+        severity: 'warning',
+        message: 'The walk-forward split is likely to be tight, so validation may be noisy.',
+        detail: 'A little more history or fewer folds usually produces more stable optimization results.',
+      });
+    }
+
+    if (estimatedBarsPerSymbol != null && estimatedBarsPerSymbol < 250) {
+      warnings.push({
+        code: 'robustness-thin',
+        severity: estimatedBarsPerSymbol < 150 ? 'danger' : 'warning',
+        message: 'This date window is fairly thin for robust parameter validation.',
+        detail: 'Bayesian optimization may still run, but fragile winners are much more likely to be rejected.',
+      });
+    }
+
+    if (this.isIntradayMlStrategy() && this.bayesianConfig.dataGranularity === '1Day') {
+      warnings.push({
+        code: 'intraday-ml-daily-bars',
+        severity: 'danger',
+        message: 'ML Signal Intraday should not be optimized on daily bars.',
+        detail: 'Its session features, confirmation logic, and retraining cadence are designed for intraday bars. Use 30 minutes by default, or another intraday interval.',
+      });
+    }
+
+    if (this.isIntradayMlStrategy() && this.bayesianConfig.walkForwardFolds > 1) {
+      warnings.push({
+        code: 'intraday-ml-folds',
+        severity: this.bayesianConfig.walkForwardFolds >= 3 ? 'danger' : 'warning',
+        message: `${this.bayesianConfig.walkForwardFolds} walk-forward folds is expensive for intraday ML.`,
+        detail: 'Each fold retrains models across the full bar history. Start with 1 fold, get a stable baseline, and only then add more validation depth.',
+      });
+    }
+
+    if (this.isIntradayMlStrategy() && this.bayesianConfig.nTrials > 15) {
+      warnings.push({
+        code: 'intraday-ml-trials',
+        severity: this.bayesianConfig.nTrials > 25 ? 'danger' : 'warning',
+        message: `${this.bayesianConfig.nTrials} trials is heavy for intraday ML.`,
+        detail: 'Each trial runs repeated model fitting and validation per symbol. Start around 8 to 12 trials unless you already have a clean baseline.',
+      });
+    }
+
+    if (
+      this.isIntradayMlStrategy() &&
+      estimatedBarsPerSymbol != null &&
+      estimatedBarsPerSymbol > 5000
+    ) {
+      warnings.push({
+        code: 'intraday-ml-window-large',
+        severity: estimatedBarsPerSymbol > 10000 ? 'danger' : 'warning',
+        message: 'This intraday window is large enough to make each ML trial slow.',
+        detail: 'Long intraday windows compound model training cost quickly. Shorter rolling windows are usually better for iteration speed and regime relevance.',
+      });
+    }
+
+    if (this.strategy?.type === 'momentum' && selectedSymbols.length > 0 && selectedSymbols.length < 8) {
+      warnings.push({
+        code: 'momentum-universe-thin',
+        severity: selectedSymbols.length < 6 ? 'danger' : 'warning',
+        message: `Cross-sectional momentum is too thin on ${selectedSymbols.length} symbol${selectedSymbols.length === 1 ? '' : 's'}.`,
+        detail: 'This monthly strategy is much more stable with 8 to 12 liquid symbols or a diversified ETF basket. Thin universes tend to overfit and fail validation.',
+      });
+    }
+
+    if (
+      this.strategy?.type === 'momentum' &&
+      this.bayesianConfig.dataGranularity === '1Day' &&
+      estimatedBarsPerSymbol != null &&
+      estimatedBarsPerSymbol < 1000
+    ) {
+      warnings.push({
+        code: 'momentum-window-short',
+        severity: 'danger',
+        message: 'Daily momentum usually needs a much longer lookback than this.',
+        detail: 'This strategy rebalances monthly, so 2Y to 3Y often does not produce enough validated trades. Use a 5Y window when practical.',
+      });
+    }
+
+    if (
+      this.strategy?.type === 'momentum' &&
+      this.bayesianConfig.dataGranularity === '1Day' &&
+      this.bayesianConfig.nTrials > 30
+    ) {
+      warnings.push({
+        code: 'momentum-trials-high',
+        severity: this.bayesianConfig.nTrials > 60 ? 'danger' : 'warning',
+        message: `${this.bayesianConfig.nTrials} trials is aggressive for daily momentum on this setup.`,
+        detail: 'Higher trial counts can overfit a low-frequency strategy into fragile winners that later fail robustness checks. Start around 20 to 30 trials.',
+      });
+    }
+
+    if (this.strategy?.type !== 'momentum' && selectedSymbols.length >= 6) {
+      warnings.push({
+        code: 'broad-basket',
+        severity: 'warning',
+        message: 'A broad symbol basket can produce compromise parameters instead of a strong fit.',
+        detail: 'If you are tuning one regime or desk, try a smaller, more coherent symbol set first.',
+      });
+    }
+
+    return {
+      estimatedBarsPerSymbol,
+      requiredBarsPerSymbol,
+      warnings,
+    };
+  }
+
+  hasDangerWarnings(warnings: readonly PreflightWarning[]): boolean {
+    return warnings.some((warning) => warning.severity === 'danger');
+  }
+
+  handleTuneDateModeChange(mode: OptimizationDateMode): void {
+    this.tuneDateMode = mode;
+    if (mode === 'rolling') {
+      this.applyRollingWindow('tune', this.tuneRollingWindow);
+      return;
+    }
+    this.persistOptimizationPreferences();
+  }
+
+  handleTuneWindowChange(window: RollingWindowPreset): void {
+    this.tuneRollingWindow = window;
+    this.applyRollingWindow('tune', window);
+  }
+
+  handleTuneManualDateChange(): void {
+    if (this.tuneDateMode === 'custom') {
+      this.persistOptimizationPreferences();
+    }
+  }
+
+  handleBayesianDateModeChange(mode: OptimizationDateMode): void {
+    this.bayesianDateMode = mode;
+    if (mode === 'rolling') {
+      this.applyRollingWindow('bayesian', this.bayesianRollingWindow);
+      return;
+    }
+    this.persistOptimizationPreferences();
+  }
+
+  handleBayesianWindowChange(window: RollingWindowPreset): void {
+    this.bayesianRollingWindow = window;
+    this.applyRollingWindow('bayesian', window);
+  }
+
+  handleBayesianManualDateChange(): void {
+    if (this.bayesianDateMode === 'custom') {
+      this.persistOptimizationPreferences();
+    }
+  }
+
+  persistOptimizationPreferences(): void {
+    const key = this.storageKey();
+    if (!key || typeof localStorage === 'undefined') {
+      return;
+    }
+
+    const payload: OptimizationPreferences = {
+      tuneSymbols: this.tuneSymbols,
+      tuneTargetWinRatePct: this.tuneTargetWinRatePct,
+      tuneConfig: { ...this.tuneConfig },
+      tuneDateMode: this.tuneDateMode,
+      tuneRollingWindow: this.tuneRollingWindow,
+      bayesianSymbols: this.bayesianSymbols,
+      bayesianConfig: { ...this.bayesianConfig },
+      bayesianDateMode: this.bayesianDateMode,
+      bayesianRollingWindow: this.bayesianRollingWindow,
+    };
+
+    localStorage.setItem(key, JSON.stringify(payload));
+  }
+
+  private loadStrategyContext(): void {
+    if (!this.strategyId) {
+      return;
+    }
+
+    if (this.isShelvedStrategy()) {
+      this.showTuneForm = false;
+      this.showBayesianForm = false;
+    }
+
+    const restored = this.restoreOptimizationPreferences();
+    if (!restored) {
+      this.applyDefaultOptimizationPreferences();
+    }
+
+    this.strategyId$.next(this.strategyId);
+    this.store.dispatch(loadRecommendations({ strategyId: this.strategyId }));
+  }
+
+  private applyDefaultOptimizationPreferences(): void {
+    const defaultSymbols = this.defaultSymbols();
+    const defaultWindow = this.defaultRollingWindow();
+    const defaultGranularity = this.defaultDataGranularity();
+
+    this.tuneConfig = {
+      ...DEFAULT_TUNE_CONFIG,
+      dataGranularity: defaultGranularity,
+    };
+    this.bayesianConfig = {
+      ...DEFAULT_BAYESIAN_CONFIG,
+      dataGranularity: defaultGranularity,
+      nTrials: this.defaultBayesianTrials(),
+    };
+    this.tuneSymbols = defaultSymbols;
+    this.bayesianSymbols = defaultSymbols;
+    this.tuneTargetWinRatePct = null;
+    this.tuneDateMode = 'rolling';
+    this.bayesianDateMode = 'rolling';
+    this.tuneRollingWindow = defaultWindow;
+    this.bayesianRollingWindow = defaultWindow;
+    this.applyRollingWindow('tune', this.tuneRollingWindow, false);
+    this.applyRollingWindow('bayesian', this.bayesianRollingWindow, false);
+    this.persistOptimizationPreferences();
+  }
+
+  private restoreOptimizationPreferences(): boolean {
+    const key = this.storageKey();
+    if (!key || typeof localStorage === 'undefined') {
+      return false;
+    }
+
+    const raw = localStorage.getItem(key);
+    if (!raw) {
+      return false;
+    }
+
+    try {
+      const parsed = JSON.parse(raw) as Partial<OptimizationPreferences>;
+      const defaultSymbols = this.defaultSymbols();
+      const defaultGranularity = this.defaultDataGranularity();
+      this.tuneSymbols = parsed.tuneSymbols?.trim() || defaultSymbols;
+      this.bayesianSymbols = parsed.bayesianSymbols?.trim() || defaultSymbols;
+      this.tuneTargetWinRatePct = parsed.tuneTargetWinRatePct ?? null;
+      this.tuneDateMode = parsed.tuneDateMode === 'custom' ? 'custom' : 'rolling';
+      this.bayesianDateMode = parsed.bayesianDateMode === 'custom' ? 'custom' : 'rolling';
+      this.tuneRollingWindow = this.normalizeRollingWindow(parsed.tuneRollingWindow);
+      this.bayesianRollingWindow = this.normalizeRollingWindow(parsed.bayesianRollingWindow);
+      this.tuneConfig = {
+        ...DEFAULT_TUNE_CONFIG,
+        ...(parsed.tuneConfig ?? {}),
+        dataGranularity: this.normalizeGranularity(
+          parsed.tuneConfig?.dataGranularity,
+          defaultGranularity,
+        ) ?? defaultGranularity,
+      };
+      this.bayesianConfig = {
+        ...DEFAULT_BAYESIAN_CONFIG,
+        ...(parsed.bayesianConfig ?? {}),
+        dataGranularity: this.normalizeGranularity(
+          parsed.bayesianConfig?.dataGranularity,
+          defaultGranularity,
+        ) ?? defaultGranularity,
+      };
+
+      if (this.isIntradayMlStrategy()) {
+        if (this.tuneConfig.dataGranularity === '1Day') {
+          this.tuneConfig = {
+            ...this.tuneConfig,
+            dataGranularity: defaultGranularity,
+          };
+        }
+        if (this.bayesianConfig.dataGranularity === '1Day') {
+          this.bayesianConfig = {
+            ...this.bayesianConfig,
+            dataGranularity: defaultGranularity,
+          };
+        }
+      }
+
+      if (this.tuneDateMode === 'rolling') {
+        this.applyRollingWindow('tune', this.tuneRollingWindow, false);
+      }
+
+      if (this.bayesianDateMode === 'rolling') {
+        this.applyRollingWindow('bayesian', this.bayesianRollingWindow, false);
+      }
+
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private storageKey(): string | null {
+    return this.strategyId ? `algotrade.optimization-preferences.${this.strategyId}` : null;
+  }
+
+  private normalizeRollingWindow(value: RollingWindowPreset | undefined): RollingWindowPreset {
+    return ROLLING_WINDOW_OPTIONS.some((item) => item.value === value)
+      ? (value as RollingWindowPreset)
+      : this.defaultRollingWindow();
+  }
+
+  private syncRollingDates(target: 'tune' | 'bayesian'): void {
+    if (target === 'tune' && this.tuneDateMode === 'rolling') {
+      this.applyRollingWindow('tune', this.tuneRollingWindow, false);
+    }
+
+    if (target === 'bayesian' && this.bayesianDateMode === 'rolling') {
+      this.applyRollingWindow('bayesian', this.bayesianRollingWindow, false);
+    }
+  }
+
+  private applyRollingWindow(
+    target: 'tune' | 'bayesian',
+    preset: RollingWindowPreset,
+    persist = true,
+  ): void {
+    const end = this.resolveLatestCompletedDate();
+    const start = this.offsetDate(end, preset);
+
+    if (target === 'tune') {
+      this.tuneConfig = {
+        ...this.tuneConfig,
+        startDate: this.formatDateForInput(start),
+        endDate: this.formatDateForInput(end),
+      };
+    } else {
+      this.bayesianConfig = {
+        ...this.bayesianConfig,
+        startDate: this.formatDateForInput(start),
+        endDate: this.formatDateForInput(end),
+      };
+    }
+
+    if (persist) {
+      this.persistOptimizationPreferences();
+    }
+  }
+
+  private resolveLatestCompletedDate(): Date {
+    const end = new Date();
+    end.setHours(0, 0, 0, 0);
+    end.setDate(end.getDate() - 1);
+
+    if (this.strategyAssetClass() !== 'crypto') {
+      while (end.getDay() === 0 || end.getDay() === 6) {
+        end.setDate(end.getDate() - 1);
+      }
+    }
+
+    return end;
+  }
+
+  private offsetDate(end: Date, preset: RollingWindowPreset): Date {
+    const start = new Date(end);
+
+    switch (preset) {
+      case '3M':
+        start.setMonth(start.getMonth() - 3);
+        break;
+      case '6M':
+        start.setMonth(start.getMonth() - 6);
+        break;
+      case '1Y':
+        start.setFullYear(start.getFullYear() - 1);
+        break;
+      case '2Y':
+        start.setFullYear(start.getFullYear() - 2);
+        break;
+      case '3Y':
+        start.setFullYear(start.getFullYear() - 3);
+        break;
+      case '5Y':
+        start.setFullYear(start.getFullYear() - 5);
+        break;
+    }
+
+    return start;
+  }
+
+  private formatDateForInput(date: Date): string {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
+
+  formatMomentumPercent(value: number): string {
+    return `${(value * 100).toFixed(1)}%`;
+  }
+
+  formatHoldingsOptions(values: readonly number[]): string {
+    if (!values.length) {
+      return 'No selectable holdings';
+    }
+    if (values.length === 1) {
+      return `${values[0]} holding`;
+    }
+    if (values.length === 2) {
+      return `${values[0]} or ${values[1]} holdings`;
+    }
+    return `${values.slice(0, -1).join(', ')}, or ${values[values.length - 1]} holdings`;
+  }
+
+  private parseSymbols(value: string): string[] {
+    return value
+      .split(',')
+      .map((symbol) => symbol.trim())
+      .filter(Boolean);
+  }
+
+  private positiveInt(value: unknown): number | null {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed)) {
+      return null;
+    }
+    const normalized = Math.trunc(parsed);
+    return normalized > 0 ? normalized : null;
+  }
+
+  private estimateBarsPerSymbol(
+    startDate: string,
+    endDate: string,
+    granularity: string,
+  ): number | null {
+    if (!startDate || !endDate) {
+      return null;
+    }
+
+    const start = new Date(`${startDate}T00:00:00`);
+    const end = new Date(`${endDate}T00:00:00`);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start > end) {
+      return null;
+    }
+
+    const days = this.strategyAssetClass() === 'crypto'
+      ? this.countCalendarDaysInclusive(start, end)
+      : this.countWeekdaysInclusive(start, end);
+
+    return Math.max(0, Math.floor(days * this.periodsPerDay(granularity)));
+  }
+
+  private countCalendarDaysInclusive(start: Date, end: Date): number {
+    const diff = end.getTime() - start.getTime();
+    return Math.floor(diff / 86_400_000) + 1;
+  }
+
+  private countWeekdaysInclusive(start: Date, end: Date): number {
+    let count = 0;
+    const cursor = new Date(start);
+    while (cursor <= end) {
+      const day = cursor.getDay();
+      if (day !== 0 && day !== 6) {
+        count += 1;
+      }
+      cursor.setDate(cursor.getDate() + 1);
+    }
+    return count;
+  }
+
+  private periodsPerDay(granularity: string): number {
+    const assetClass = this.strategyAssetClass();
+    switch (granularity) {
+      case '1Min':
+        return assetClass === 'crypto' ? 1440 : 390;
+      case '5Min':
+        return assetClass === 'crypto' ? 288 : 78;
+      case '15Min':
+        return assetClass === 'crypto' ? 96 : 26;
+      case '30Min':
+        return assetClass === 'crypto' ? 48 : 13;
+      case '1Hour':
+        return assetClass === 'crypto' ? 24 : 7;
+      case '4Hour':
+        return assetClass === 'crypto' ? 6 : 2;
+      case '1Day':
+      default:
+        return 1;
+    }
+  }
+
+  private defaultRollingWindow(): RollingWindowPreset {
+    if (this.strategy?.type === 'momentum') {
+      return '5Y';
+    }
+
+    if (this.isIntradayMlStrategy()) {
+      return '6M';
+    }
+
+    return '2Y';
+  }
+
+  private defaultBayesianTrials(): number {
+    if (this.strategy?.type === 'momentum') {
+      return 20;
+    }
+
+    if (this.isIntradayMlStrategy()) {
+      return 12;
+    }
+
+    return DEFAULT_BAYESIAN_CONFIG.nTrials;
+  }
+
+  private defaultDataGranularity(): OptimizationGranularity {
+    const configured = this.normalizeGranularity(
+      (this.strategy?.config as { data_granularity?: string } | undefined)?.data_granularity,
+      null,
+    );
+    if (configured) {
+      return configured;
+    }
+
+    if (this.isIntradayMlStrategy()) {
+      return '30Min';
+    }
+
+    return '1Day';
+  }
+
+  private normalizeGranularity(
+    value: string | undefined | null,
+    fallback: OptimizationGranularity | null = '1Day',
+  ): OptimizationGranularity | null {
+    const normalized = String(value ?? '').trim().toLowerCase();
+    switch (normalized) {
+      case '5m':
+      case '5min':
+        return '5Min';
+      case '15m':
+      case '15min':
+        return '15Min';
+      case '30m':
+      case '30min':
+        return '30Min';
+      case '1h':
+      case '1hour':
+      case '60m':
+      case '60min':
+        return '1Hour';
+      case '4h':
+      case '4hour':
+      case '240m':
+      case '240min':
+        return '4Hour';
+      case '1d':
+      case '1day':
+      case 'day':
+        return '1Day';
+      default:
+        return fallback;
+    }
+  }
+
+  private isIntradayMlStrategy(): boolean {
+    return this.strategy?.type === 'ml_signal_intraday';
+  }
+
+  isShelvedStrategy(): boolean {
+    return isShelvedStrategyType(this.strategy?.type);
+  }
+
+  private strategyAssetClass(): 'equity' | 'crypto' {
+    const assetClass = (this.strategy?.config as { universe?: { assetClass?: 'equity' | 'crypto' } } | undefined)
+      ?.universe?.assetClass;
+    return assetClass === 'crypto' ? 'crypto' : 'equity';
+  }
+
+  private defaultSymbols(): string {
+    const symbols = (this.strategy?.config as { universe?: { symbols?: string[] } } | undefined)
+      ?.universe?.symbols;
+    if (this.strategy?.type === 'momentum' && this.strategyAssetClass() === 'equity') {
+      if (Array.isArray(symbols) && symbols.length >= 8) {
+        return symbols.join(', ');
+      }
+      return MOMENTUM_RECOMMENDED_SYMBOLS.join(', ');
+    }
+    return Array.isArray(symbols) ? symbols.join(', ') : '';
   }
 }

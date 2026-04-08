@@ -17,9 +17,9 @@ from core.models.events import BarEvent, SignalEvent
 TS = datetime(2024, 3, 15, 14, 30, tzinfo=timezone.utc)
 
 
-def bar(close=100.0, volume=100_000, high=None, low=None) -> BarEvent:
+def bar(symbol="AAPL", close=100.0, volume=100_000, high=None, low=None) -> BarEvent:
     c = UnifiedCandle(
-        symbol="AAPL", interval="5m",
+        symbol=symbol, interval="5m",
         open=Decimal(str(close)),
         high=Decimal(str(high or close + 0.5)),
         low=Decimal(str(low or close - 0.5)),
@@ -30,13 +30,14 @@ def bar(close=100.0, volume=100_000, high=None, low=None) -> BarEvent:
     return BarEvent(timestamp=TS, candle=c)
 
 
-def signal(side=OrderSide.BUY, qty=100, order_type=OrderType.MARKET, limit=None) -> SignalEvent:
+def signal(symbol="AAPL", side=OrderSide.BUY, qty=100, order_type=OrderType.MARKET, limit=None, context=None) -> SignalEvent:
     return SignalEvent(
-        timestamp=TS, symbol="AAPL",
+        timestamp=TS, symbol=symbol,
         side=side, order_type=order_type,
         quantity=Decimal(str(qty)),
         limit_price=Decimal(str(limit)) if limit else None,
         strategy_id="test",
+        signal_context=dict(context or {}),
     )
 
 
@@ -44,6 +45,7 @@ def portfolio(cash=100_000, positions=None):
     p = MagicMock()
     p.cash = Decimal(str(cash))
     p.open_positions = positions or {}
+    p.last_prices = {}
     p.get_symbol_exposure.return_value = Decimal("0")
     p.get_sector_exposure.return_value = Decimal("0")
     return p
@@ -73,6 +75,80 @@ class TestMarketOrders:
         model = ExecutionModel(ExecutionModelConfig())
         fills = model.process_signal(signal(), portfolio(), None, TS)
         assert fills == []
+
+    def test_exit_without_bar_uses_last_price(self):
+        model = ExecutionModel(ExecutionModelConfig(
+            fee_model="zero",
+            slippage_fixed_bps=0,
+            equity_slippage_bps=0,
+        ))
+        p = portfolio()
+        p.last_prices = {"AAPL": Decimal("101.25")}
+        sig = SignalEvent(
+            timestamp=TS,
+            symbol="AAPL",
+            side=OrderSide.SELL,
+            order_type=OrderType.MARKET,
+            quantity=Decimal("10"),
+            strategy_id="test",
+            signal_context={"exit_reason": "eod_force_close"},
+        )
+        fills = model.process_signal(sig, p, None, TS)
+        assert len(fills) == 1
+        assert fills[0].price == Decimal("101.25")
+
+    def test_buy_exit_not_blocked_by_zero_cash(self):
+        model = ExecutionModel(ExecutionModelConfig(
+            fee_model="zero",
+            slippage_fixed_bps=0,
+            equity_slippage_bps=0,
+        ))
+        short_pos = MagicMock()
+        short_pos.quantity = Decimal("10")
+        short_pos.is_short = True
+        fills = model.process_signal(
+            SignalEvent(
+                timestamp=TS,
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("10"),
+                strategy_id="test",
+                signal_context={"exit_reason": "stop_loss"},
+            ),
+            portfolio(cash=0, positions={"AAPL": short_pos}),
+            bar(close=100.0, volume=1000),
+            TS,
+        )
+        assert len(fills) == 1
+        assert fills[0].quantity == Decimal("10")
+
+    def test_exit_ignores_zero_volume_bar(self):
+        model = ExecutionModel(ExecutionModelConfig(
+            fee_model="zero",
+            slippage_fixed_bps=0,
+            equity_slippage_bps=0,
+            reject_zero_volume=True,
+        ))
+        long_pos = MagicMock()
+        long_pos.quantity = Decimal("10")
+        long_pos.is_short = False
+        fills = model.process_signal(
+            SignalEvent(
+                timestamp=TS,
+                symbol="AAPL",
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("10"),
+                strategy_id="test",
+                signal_context={"exit_reason": "eod_force_close"},
+            ),
+            portfolio(positions={"AAPL": long_pos}),
+            bar(close=100.0, volume=0),
+            TS,
+        )
+        assert len(fills) == 1
+        assert fills[0].quantity == Decimal("10")
 
     def test_insufficient_cash_reduces_qty(self):
         model = ExecutionModel(ExecutionModelConfig(slippage_fixed_bps=0, fee_model="zero"))
@@ -106,6 +182,26 @@ class TestMarketOrders:
         if fills:
             assert float(fills[0].quantity) <= 1000
 
+    def test_crypto_partial_fill_respects_fractional_quantity(self):
+        model = ExecutionModel(ExecutionModelConfig(
+            max_order_volume_pct=10.0,
+            partial_fill_enabled=True,
+            partial_fill_probability=1.0,
+            fee_model="zero",
+            equity_slippage_bps=0,
+            crypto_slippage_bps=0,
+        ))
+
+        fills = model.process_signal(
+            signal(symbol="BTC/USD", qty=1.0),
+            portfolio(cash=100_000),
+            bar(symbol="BTC/USD", close=50_000.0, volume=0.02),
+            TS,
+        )
+
+        assert len(fills) == 1
+        assert Decimal("0") < fills[0].quantity < Decimal("1")
+
     def test_order_capped_at_max_volume_no_partial(self):
         model = ExecutionModel(ExecutionModelConfig(
             max_order_volume_pct=10.0,
@@ -132,6 +228,60 @@ class TestMarketOrders:
         assert f.side == OrderSide.BUY
         assert f.quantity == Decimal("50")
         assert f.commission == Decimal("0")
+
+    def test_market_fill_records_reference_price_and_slippage_bps(self):
+        model = ExecutionModel(ExecutionModelConfig(
+            fee_model="zero",
+            slippage_fixed_bps=12.0,
+            equity_half_spread_bps=3.0,
+        ))
+        fills = model.process_signal(signal(side=OrderSide.BUY, qty=10), portfolio(), bar(close=100.0), TS)
+        fill = fills[0]
+        assert fill.signal_context["expected_fill_price"] == pytest.approx(100.0)
+        assert fill.signal_context["fill_model"] == "market"
+        assert fill.signal_context["fill_reference_source"] == "bar_close"
+        assert fill.signal_context["fill_slippage_bps"] == pytest.approx(15.0)
+        assert fill.signal_context["expected_model_slippage_bps"] == pytest.approx(15.0)
+        assert fill.signal_context["actual_fill_slippage_bps"] == pytest.approx(15.0)
+
+    def test_pair_entry_batch_scales_to_weakest_leg(self):
+        model = ExecutionModel(ExecutionModelConfig(
+            max_order_volume_pct=10.0,
+            partial_fill_enabled=False,
+            fee_model="zero",
+            equity_slippage_bps=0,
+            crypto_slippage_bps=0,
+        ))
+
+        fills = model.process_pair_entry_signals(
+            signals=[
+                signal(
+                    symbol="BTC/USD",
+                    side=OrderSide.BUY,
+                    qty=0.01,
+                    context={"pair_id": "BTC/USD__ETH/USD", "pair_action": "entry"},
+                ),
+                signal(
+                    symbol="ETH/USD",
+                    side=OrderSide.SELL,
+                    qty=10,
+                    context={"pair_id": "BTC/USD__ETH/USD", "pair_action": "entry"},
+                ),
+            ],
+            portfolio=portfolio(cash=100_000),
+            current_bars={
+                "BTC/USD": bar(symbol="BTC/USD", close=50_000.0, volume=1.0),
+                "ETH/USD": bar(symbol="ETH/USD", close=3_000.0, volume=10.0),
+            },
+            timestamp=TS,
+        )
+
+        assert len(fills) == 2
+        fills_by_symbol = {fill.symbol: fill for fill in fills}
+        assert fills_by_symbol["BTC/USD"].quantity == Decimal("0.001")
+        assert fills_by_symbol["ETH/USD"].quantity == Decimal("1.00000000")
+        assert fills_by_symbol["BTC/USD"].signal_context["pair_fill_ratio"] == pytest.approx(0.1)
+        assert fills_by_symbol["ETH/USD"].signal_context["pair_fill_ratio"] == pytest.approx(0.1)
 
 
 # ── Limit Order Tests ─────────────────────────────────────────────────────────
@@ -190,6 +340,19 @@ class TestLimitOrders:
         # 5bps on 100 * $99 = $49.50 * 0.0005 = ~$0.247
         assert float(fills[0].commission) > 0
 
+    def test_limit_fill_records_zero_slippage_bps(self):
+        model = ExecutionModel(ExecutionModelConfig(fee_model="zero"))
+        fills = model.process_signal(
+            signal(order_type=OrderType.LIMIT, limit=99.0, qty=10),
+            portfolio(),
+            bar(close=100.0, low=98.0),
+            TS,
+        )
+        fill = fills[0]
+        assert fill.signal_context["expected_fill_price"] == pytest.approx(99.0)
+        assert fill.signal_context["fill_slippage_bps"] == pytest.approx(0.0)
+        assert fill.signal_context["fill_model"] == "limit"
+
 
 # ── Stop Order Tests ──────────────────────────────────────────────────────────
 
@@ -199,6 +362,7 @@ def stop_signal(side=OrderSide.SELL, qty=100, stop_price=95.0) -> SignalEvent:
         side=side, order_type=OrderType.STOP,
         quantity=Decimal(str(qty)),
         limit_price=Decimal(str(stop_price)),
+        stop_price=Decimal(str(stop_price)),
         strategy_id="test",
     )
 
@@ -269,6 +433,25 @@ class TestStopOrders:
         assert len(fills) == 1
         assert fills[0].price == Decimal("95.0")
 
+    def test_stop_order_uses_stop_price_field_when_limit_price_missing(self):
+        model = ExecutionModel(ExecutionModelConfig(fee_model="zero"))
+        fills = model.process_signal(
+            SignalEvent(
+                timestamp=TS,
+                symbol="AAPL",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP,
+                quantity=Decimal("100"),
+                stop_price=Decimal("95.0"),
+                strategy_id="test",
+            ),
+            portfolio(),
+            bar_ohlc(open_=100.0, high=101.0, low=94.0, close=96.0),
+            TS,
+        )
+        assert len(fills) == 1
+        assert fills[0].price == Decimal("95.0")
+
     # ── STOP BUY (short SL exit / cover) ─────────────────────────────────
 
     def test_stop_buy_fills_at_stop_price_when_high_hits(self):
@@ -306,6 +489,19 @@ class TestStopOrders:
         )
         assert len(fills) == 1
         assert fills[0].price == Decimal("108.0")  # filled at open, not 105
+
+    def test_stop_gap_fill_records_adverse_slippage_bps(self):
+        model = ExecutionModel(ExecutionModelConfig(fee_model="zero"))
+        fills = model.process_signal(
+            stop_signal(side=OrderSide.SELL, stop_price=95.0),
+            portfolio(),
+            bar_ohlc(open_=92.0, high=93.0, low=90.0, close=91.0),
+            TS,
+        )
+        fill = fills[0]
+        assert fill.signal_context["expected_fill_price"] == pytest.approx(95.0)
+        assert fill.signal_context["fill_model"] == "stop"
+        assert fill.signal_context["fill_slippage_bps"] == pytest.approx((95.0 - 92.0) / 95.0 * 10000, rel=1e-6)
 
     # ── Edge cases ────────────────────────────────────────────────────────
 
@@ -439,6 +635,20 @@ class TestCommissionModels:
         model = ExecutionModel(cfg)
         comm = model._compute_commission(Decimal("100"), Decimal("50.00"), symbol="AAPL")
         assert comm == Decimal("1.00")  # per-share, min applies
+
+    def test_default_fee_min_is_zero(self):
+        """PROFIT-02: default fee_min_per_order must be $0 (Alpaca has no floor)."""
+        model = ExecutionModel(ExecutionModelConfig())
+        # 10 shares × $0.005 = $0.05 — must NOT be raised to $1 with zero-min default
+        comm = model._compute_commission(Decimal("10"), Decimal("100.00"), symbol="AAPL")
+        assert comm == Decimal("0.05")
+
+    def test_small_lot_not_inflated_by_old_one_dollar_minimum(self):
+        """PROFIT-02: a 1-share order must not cost $1 when fee_min_per_order=0."""
+        model = ExecutionModel(ExecutionModelConfig())
+        # 1 share × $0.005 = $0.005; old $1 minimum would inflate this 200x
+        comm = model._compute_commission(Decimal("1"), Decimal("100.00"), symbol="AAPL")
+        assert float(comm) == pytest.approx(0.005)
 
     def test_update_atr_caches_value(self):
         model = ExecutionModel(ExecutionModelConfig())

@@ -107,8 +107,48 @@ class TestPublish:
 class TestErrorHandler:
     @pytest.mark.asyncio
     async def test_on_error_logs_without_raising(self, service):
-        # Should not raise
-        await service._on_error({"reason": "max_retries_exceeded"})
+        with patch("services.market_data.main.dispatch_alert", new=AsyncMock(return_value={"status": "sent"})) as mock_alert:
+            await service._on_error({"reason": "max_retries_exceeded"})
+        mock_alert.assert_awaited_once()
+
+
+class TestHealth:
+    @pytest.mark.asyncio
+    async def test_health_snapshot_reports_checks(self, service):
+        with patch("services.market_data.main.check_redis", new=AsyncMock(return_value={"status": "ok"})), \
+             patch("services.market_data.main.check_alpaca_data", new=AsyncMock(return_value={"status": "ok"})):
+            service._running = True
+            result = await service.health_snapshot()
+
+        assert result["status"] == "ok"
+        assert result["checks"]["alpaca_data"]["status"] == "ok"
+        assert result["checks"]["equity_stream"]["status"] == "ok"
+
+    def test_health_endpoint_returns_snapshot(self):
+        from fastapi.testclient import TestClient
+        from services.market_data.main import app
+
+        with patch("services.market_data.main.MarketDataService.start", new=AsyncMock()), \
+             patch("services.market_data.main.MarketDataService.stop", new=AsyncMock()), \
+             patch("services.market_data.main.MarketDataService.health_snapshot", new=AsyncMock(return_value={"status": "ok", "checks": {}})):
+            with TestClient(app) as client:
+                resp = client.get("/health")
+
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ok"
+
+    def test_health_endpoint_echoes_correlation_id(self):
+        from fastapi.testclient import TestClient
+        from services.market_data.main import app
+
+        with patch("services.market_data.main.MarketDataService.start", new=AsyncMock()), \
+             patch("services.market_data.main.MarketDataService.stop", new=AsyncMock()), \
+             patch("services.market_data.main.MarketDataService.health_snapshot", new=AsyncMock(return_value={"status": "ok", "checks": {}})):
+            with TestClient(app) as client:
+                resp = client.get("/health", headers={"X-Correlation-ID": "md-corr-1"})
+
+        assert resp.status_code == 200
+        assert resp.headers["X-Correlation-ID"] == "md-corr-1"
 
 
 class TestIdleMode:

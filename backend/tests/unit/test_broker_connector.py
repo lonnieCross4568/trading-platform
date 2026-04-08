@@ -35,17 +35,19 @@ def _order(
     side: OrderSide = OrderSide.BUY,
     limit_price: Decimal | None = None,
     stop_price: Decimal | None = None,
+    tif: TimeInForce = TimeInForce.DAY,
+    symbol: str = "AAPL",
 ) -> Order:
     from uuid import uuid4
     return Order(
         session_id=uuid4(),
-        symbol="AAPL",
+        symbol=symbol,
         side=side,
         type=order_type,
         quantity=Decimal("100"),
         limit_price=limit_price,
         stop_price=stop_price,
-        time_in_force=TimeInForce.DAY,
+        time_in_force=tif,
     )
 
 
@@ -143,6 +145,21 @@ class TestSubmitOrder:
         with pytest.raises(ValueError, match="limit_price"):
             connector.submit_order(order)
 
+    def test_stop_order_submitted(self, connector):
+        mock_result = MagicMock()
+        mock_result.id = uuid4()
+        connector._client.submit_order.return_value = mock_result
+
+        order = _order(order_type=OrderType.STOP, stop_price=Decimal("145.00"))
+        broker_id = connector.submit_order(order)
+        assert broker_id == str(mock_result.id)
+        connector._client.submit_order.assert_called_once()
+
+    def test_stop_order_without_price_raises(self, connector):
+        order = _order(order_type=OrderType.STOP, stop_price=None)
+        with pytest.raises(ValueError, match="stop_price"):
+            connector.submit_order(order)
+
     def test_trailing_stop_order_submitted(self, connector):
         mock_result = MagicMock()
         mock_result.id = uuid4()
@@ -152,9 +169,30 @@ class TestSubmitOrder:
         broker_id = connector.submit_order(order)
         assert broker_id == str(mock_result.id)
 
+    def test_moc_market_order_maps_to_cls(self, connector):
+        mock_result = MagicMock()
+        mock_result.id = uuid4()
+        connector._client.submit_order.return_value = mock_result
+
+        order = _order(order_type=OrderType.MARKET, tif=TimeInForce.MOC)
+        connector.submit_order(order)
+
+        request = connector._client.submit_order.call_args.kwargs["order_data"]
+        assert str(request.time_in_force).lower().endswith("cls")
+
+    def test_moc_limit_order_rejected(self, connector):
+        order = _order(order_type=OrderType.LIMIT, limit_price=Decimal("150"), tif=TimeInForce.MOC)
+        with pytest.raises(ValueError, match="MOC orders must be submitted as market orders"):
+            connector.submit_order(order)
+
+    def test_moc_crypto_order_rejected(self, connector):
+        order = _order(order_type=OrderType.MARKET, tif=TimeInForce.MOC, symbol="BTC/USD")
+        with pytest.raises(ValueError, match="only supported for equities"):
+            connector.submit_order(order)
+
     def test_unsupported_order_type_raises(self, connector):
         order = _order()
-        order.type = OrderType.STOP_LIMIT  # unsupported in mapping
+        order.type = OrderType.STOP_LIMIT  # still unsupported
         with pytest.raises(ValueError, match="Unsupported order type"):
             connector.submit_order(order)
 
@@ -220,6 +258,22 @@ class TestGetOrder:
         result = connector.get_order("broker_id_123")
         assert result["status"] == OrderStatus.FILLED
         assert result["filled_quantity"] == Decimal("100")
+
+    def test_enum_status_uses_value_for_mapping(self, connector):
+        class DummyStatus:
+            value = "filled"
+
+        mock_order = MagicMock()
+        mock_order.id = uuid4()
+        mock_order.status = DummyStatus()
+        mock_order.filled_qty = "100"
+        mock_order.filled_avg_price = "150.50"
+        mock_order.submitted_at = datetime.now(timezone.utc)
+        mock_order.filled_at = datetime.now(timezone.utc)
+        connector._client.get_order_by_id.return_value = mock_order
+
+        result = connector.get_order("broker_id_123")
+        assert result["status"] == OrderStatus.FILLED
 
     def test_unknown_status_defaults_to_pending(self, connector):
         mock_order = MagicMock()

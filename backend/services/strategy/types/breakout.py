@@ -47,7 +47,9 @@ class BreakoutStrategy(BaseStrategy):
             self._atr_highs: dict[str, deque[float]] = {}
             self._atr_lows: dict[str, deque[float]] = {}
             self._atr_closes: dict[str, deque[float]] = {}
-            self._bars_held: dict[str, int] = {}
+            # Separate metadata dict — never used to gate entries.
+            # Entry/exit gating uses base class _open_positions (fill-driven).
+            self._pos_meta: dict[str, dict] = {}
 
         period = int(self.config.get("breakout_period", 20))
         atr_period = int(self.config.get("atr_period", 14))
@@ -59,7 +61,6 @@ class BreakoutStrategy(BaseStrategy):
         self._atr_highs[symbol] = deque(maxlen=atr_period + 2)
         self._atr_lows[symbol] = deque(maxlen=atr_period + 2)
         self._atr_closes[symbol] = deque(maxlen=atr_period + 2)
-        self._bars_held[symbol] = 0
 
     def _update_indicators(self, event: BarEvent) -> None:
         self._push_bar(event.candle)
@@ -68,6 +69,7 @@ class BreakoutStrategy(BaseStrategy):
         sym = candle.symbol
         if sym not in self._highs:
             return
+        self._record_entry_filter_bar(candle)
         self._highs[sym].append(float(candle.high))
         self._lows[sym].append(float(candle.low))
         self._closes[sym].append(float(candle.close))
@@ -135,37 +137,50 @@ class BreakoutStrategy(BaseStrategy):
         position_size_pct = float(self.config.get("position_size_pct", 5.0)) / 100
 
         # ── Exit logic ────────────────────────────────────────────────────
+        # Gate on base-class _open_positions which is updated via on_fill callbacks.
+        # This avoids the race condition where manually deleting the position
+        # before the fill arrives causes immediate re-entry.
         if sym in self._open_positions:
-            self._bars_held[sym] = self._bars_held.get(sym, 0) + 1
-            pos = self._open_positions[sym]
-            pos_side = pos.get("side", OrderSide.BUY)
-            entry = float(pos["entry_price"])
-            bars_held = self._bars_held[sym]
+            meta = self._pos_meta.get(sym, {})
+            meta["bars_held"] = meta.get("bars_held", 0) + 1
+            self._pos_meta[sym] = meta
 
-            tp_price = entry + atr * atr_tp_mult if pos_side == OrderSide.BUY else entry - atr * atr_tp_mult
-            sl_price = entry - atr * atr_stop_mult if pos_side == OrderSide.BUY else entry + atr * atr_stop_mult
+            position = self._open_positions[sym]
+            pos_side = position.get("side", OrderSide.BUY)
+            managed_scale_out = bool(position.get("scale_out_enabled"))
+
+            if managed_scale_out and not self.is_backtest:
+                managed_signals = self._check_managed_protection_exits(sym, candle, event.timestamp)
+                if managed_signals:
+                    return managed_signals
+
+            # Use TP/SL prices frozen at entry time (stored in meta).
+            # If not available (legacy), fall back to computing from current ATR.
+            tp_price = meta.get("tp_price", float("inf") if pos_side == OrderSide.BUY else 0.0)
+            sl_price = meta.get("sl_price", 0.0 if pos_side == OrderSide.BUY else float("inf"))
+            bars_held = meta["bars_held"]
 
             exit_reason = None
             exit_order_type = OrderType.MARKET
             exit_price = None
 
             if pos_side == OrderSide.BUY:
-                if bar_high >= tp_price:
+                if not managed_scale_out and bar_high >= tp_price:
                     exit_reason = "take_profit"
                     exit_order_type = OrderType.LIMIT
                     exit_price = Decimal(str(round(tp_price, 8)))
-                elif bar_low <= sl_price:
+                elif not managed_scale_out and bar_low <= sl_price:
                     exit_reason = "stop_loss"
                     exit_order_type = OrderType.STOP
                     exit_price = Decimal(str(round(sl_price, 8)))
                 elif bars_held >= max_hold:
                     exit_reason = "time_exit"
             else:
-                if bar_low <= tp_price:
+                if not managed_scale_out and bar_low <= tp_price:
                     exit_reason = "take_profit"
                     exit_order_type = OrderType.LIMIT
                     exit_price = Decimal(str(round(tp_price, 8)))
-                elif bar_high >= sl_price:
+                elif not managed_scale_out and bar_high >= sl_price:
                     exit_reason = "stop_loss"
                     exit_order_type = OrderType.STOP
                     exit_price = Decimal(str(round(sl_price, 8)))
@@ -173,18 +188,21 @@ class BreakoutStrategy(BaseStrategy):
                     exit_reason = "time_exit"
 
             if exit_reason:
-                self._bars_held[sym] = 0
+                qty = Decimal(str(position.get("quantity", 0)))
                 exit_side = OrderSide.SELL if pos_side == OrderSide.BUY else OrderSide.BUY
                 signals.append(self._make_exit_signal(
                     symbol=sym,
-                    quantity=Decimal(str(pos["quantity"])),
+                    quantity=qty,
                     timestamp=event.timestamp,
                     side=exit_side,
                     order_type=exit_order_type,
                     limit_price=exit_price,
                     reason=exit_reason,
                 ))
-                del self._open_positions[sym]
+                # DO NOT delete _open_positions[sym] here.
+                # The base class on_fill will clean it up when the fill arrives.
+                # Mark as exiting so we don't emit duplicate exits next bar.
+                self._pos_meta[sym]["exiting"] = True
             return signals  # always return — no new entry while in a position
 
         # ── Entry logic ───────────────────────────────────────────────────
@@ -199,8 +217,18 @@ class BreakoutStrategy(BaseStrategy):
         # Long breakout: close (or high) breaks above channel high
         breakout_trigger = close if require_close_above else bar_high
         if breakout_trigger > channel_high:
-            self._bars_held[sym] = 0
-            self._open_positions[sym] = {"side": OrderSide.BUY, "entry_price": close, "quantity": qty}
+            tp_price = close + atr * atr_tp_mult
+            sl_price = close - atr * atr_stop_mult
+            entry_signal_quality = max(
+                0.0,
+                min(1.0, (breakout_trigger - channel_high) / atr),
+            ) if atr > 0 else 0.0
+            self._pos_meta[sym] = {
+                "bars_held": 0,
+                "tp_price": tp_price,
+                "sl_price": sl_price,
+                "exiting": False,
+            }
             signals.append(self._make_entry_signal(
                 symbol=sym,
                 quantity=Decimal(str(qty)),
@@ -211,13 +239,26 @@ class BreakoutStrategy(BaseStrategy):
                     "channel_low": round(channel_low, 4),
                     "atr": round(atr, 4),
                     "entry_reason": "breakout_long",
+                    "entry_signal_quality": round(entry_signal_quality, 4),
+                    "tp_price": round(tp_price, 4),
+                    "sl_price": round(sl_price, 4),
                 },
             ))
 
         # Short breakout: close (or low) breaks below channel low
         elif allow_short and (close if require_close_above else bar_low) < channel_low:
-            self._bars_held[sym] = 0
-            self._open_positions[sym] = {"side": OrderSide.SELL, "entry_price": close, "quantity": qty}
+            tp_price = close - atr * atr_tp_mult
+            sl_price = close + atr * atr_stop_mult
+            entry_signal_quality = max(
+                0.0,
+                min(1.0, (channel_low - (close if require_close_above else bar_low)) / atr),
+            ) if atr > 0 else 0.0
+            self._pos_meta[sym] = {
+                "bars_held": 0,
+                "tp_price": tp_price,
+                "sl_price": sl_price,
+                "exiting": False,
+            }
             signals.append(self._make_entry_signal(
                 symbol=sym,
                 quantity=Decimal(str(qty)),
@@ -228,10 +269,13 @@ class BreakoutStrategy(BaseStrategy):
                     "channel_low": round(channel_low, 4),
                     "atr": round(atr, 4),
                     "entry_reason": "breakout_short",
+                    "entry_signal_quality": round(entry_signal_quality, 4),
+                    "tp_price": round(tp_price, 4),
+                    "sl_price": round(sl_price, 4),
                 },
             ))
 
-        return signals
+        return self._filter_entry_signals(signals, event.timestamp)
 
     # ── Position sizing ───────────────────────────────────────────────────
 

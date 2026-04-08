@@ -43,6 +43,18 @@ _STRATEGY_REGISTRY: dict[str, tuple[str, str]] = {
         "services.strategy.types.breakout",
         "BreakoutStrategy",
     ),
+    "momentum": (
+        "services.strategy.types.momentum",
+        "MomentumStrategy",
+    ),
+    "pairs_trading": (
+        "services.strategy.types.pairs_trading",
+        "PairsTradingStrategy",
+    ),
+    "hybrid": (
+        "services.strategy.types.hybrid",
+        "HybridStrategy",
+    ),
 }
 
 

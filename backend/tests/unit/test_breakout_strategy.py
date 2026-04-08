@@ -25,7 +25,7 @@ from services.strategy.types.breakout import BreakoutStrategy
 from services.strategy.loader import get_strategy_class
 from core.models.entities import UnifiedCandle
 from core.models.enums import DataProvider, OrderSide, OrderType
-from core.models.events import BarEvent
+from core.models.events import BarEvent, FillEvent
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -84,6 +84,21 @@ def _feed_bars(strat: BreakoutStrategy, prices: list[float], start_dt: datetime 
     for i, p in enumerate(prices):
         signals = strat.on_bar(_bar(p, dt=dt + timedelta(minutes=30 * i)))
     return signals
+
+
+def _simulate_fill(strat: BreakoutStrategy, symbol: str, side: OrderSide, price: float,
+                   qty: float, dt: datetime) -> None:
+    """Inject a fill into the strategy via on_fill, mirroring what the backtest engine does."""
+    fill_event = FillEvent(
+        timestamp=dt,
+        symbol=symbol,
+        side=side,
+        quantity=Decimal(str(qty)),
+        price=Decimal(str(price)),
+        commission=Decimal("0"),
+        signal_context={},
+    )
+    strat.on_fill(fill_event)
 
 
 # ── Channel tests ─────────────────────────────────────────────────────────────
@@ -168,10 +183,32 @@ class TestEntry:
         dt = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
         for i in range(5):
             s.on_bar(_bar(100.0, dt=dt + timedelta(minutes=30 * i)))
-        # First breakout bar
-        s.on_bar(_bar(102.0, dt=dt + timedelta(minutes=150)))
+        # First breakout bar — emit entry signal
+        entry_signals = s.on_bar(_bar(102.0, dt=dt + timedelta(minutes=150)))
+        entry = next(sig for sig in entry_signals if sig.side == OrderSide.BUY)
+        # Simulate the fill arriving (as the backtest engine would do)
+        _simulate_fill(s, SYMBOL, OrderSide.BUY, 102.0, float(entry.quantity), dt + timedelta(minutes=150))
         # Second bar still above channel — should not re-enter
         signals = s.on_bar(_bar(103.0, dt=dt + timedelta(minutes=180)))
+        assert not any(sig.side == OrderSide.BUY for sig in signals)
+
+    def test_higher_tf_confirmation_blocks_countertrend_breakout(self):
+        s = _make_strat(
+            higher_tf_sma_period=3,
+            higher_tf_multiple=4,
+            allowed_entry_windows="00:00-23:59",
+        )
+        dt = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+        prices = [
+            150.0, 149.0, 148.0, 150.0,
+            145.0, 144.0, 143.0, 145.0,
+            140.0, 139.0, 138.0, 140.0,
+            136.0, 137.0, 139.0, 142.0,
+        ]
+        for idx, price in enumerate(prices[:-1]):
+            s.on_bar(_bar(price, dt=dt + timedelta(minutes=30 * idx)))
+
+        signals = s.on_bar(_bar(prices[-1], dt=dt + timedelta(minutes=30 * (len(prices) - 1))))
         assert not any(sig.side == OrderSide.BUY for sig in signals)
 
 
@@ -183,7 +220,11 @@ class TestExit:
         dt = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
         for i in range(5):
             strat.on_bar(_bar(100.0, dt=dt + timedelta(minutes=30 * i)))
-        strat.on_bar(_bar(entry_price, dt=dt + timedelta(minutes=150)))
+        entry_signals = strat.on_bar(_bar(entry_price, dt=dt + timedelta(minutes=150)))
+        entry = next((s for s in entry_signals if s.side == OrderSide.BUY), None)
+        if entry:
+            _simulate_fill(strat, SYMBOL, OrderSide.BUY, entry_price, float(entry.quantity),
+                           dt + timedelta(minutes=150))
         return dt + timedelta(minutes=180)
 
     def test_take_profit_exit(self):
@@ -217,6 +258,16 @@ class TestExit:
         exits = [sig for sig in signals if sig.side == OrderSide.SELL]
         assert len(exits) == 1
         assert exits[0].signal_context.get("exit_reason") == "time_exit"
+
+    def test_scale_out_backtest_defers_take_profit_to_portfolio(self):
+        s = _make_strat()
+        next_dt = self._enter(s)
+        s._open_positions[SYMBOL]["scale_out_enabled"] = True
+        s._open_positions[SYMBOL]["scale_out_fraction"] = 0.5
+
+        signals = s.on_bar(_bar(102.0, high=200.0, low=101.0, dt=next_dt))
+        exits = [sig for sig in signals if sig.side == OrderSide.SELL]
+        assert exits == []
 
 
 # ── Position sizing ───────────────────────────────────────────────────────────

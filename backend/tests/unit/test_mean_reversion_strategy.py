@@ -179,6 +179,16 @@ class TestOnBarEntry:
         buy_signals = [sig for sig in signals if sig.side == OrderSide.BUY]
         assert buy_signals == []
 
+    def test_entry_signal_includes_explicit_tp_and_sl_prices(self):
+        s = self._oversold_strat(obi=0.8, news_sentiment=0.1)
+        s._indicators["AAPL"]["rsi"]._avg_gain = 0.0
+        s._indicators["AAPL"]["rsi"]._avg_loss = 1.0
+        s._indicators["AAPL"]["rsi"]._count = 10
+        signals = s.on_bar(_bar(close=92.0))
+        buy_signal = next(sig for sig in signals if sig.side == OrderSide.BUY)
+        assert buy_signal.signal_context["sl_price"] < 92.0
+        assert buy_signal.signal_context["tp_price"] > 92.0
+
 
 class TestOnBarRsiExit:
     def test_rsi_exit_when_reverted(self):

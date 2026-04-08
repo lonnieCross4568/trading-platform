@@ -5,6 +5,10 @@ export const login = createAction(
   '[Auth] Login',
   props<{ email: string; password: string }>()
 );
+export const restoreSession = createAction(
+  '[Auth] Restore Session',
+  props<{ token: string }>()
+);
 export const loginSuccess = createAction(
   '[Auth] Login Success',
   props<{ user: User; token: string }>()
@@ -34,6 +38,10 @@ export const loadCurrentUserSuccess = createAction(
 );
 export const loadCurrentUserFailure = createAction(
   '[Auth] Load Current User Failure',
+  props<{ error: string }>()
+);
+export const sessionInvalid = createAction(
+  '[Auth] Session Invalid',
   props<{ error: string }>()
 );
 

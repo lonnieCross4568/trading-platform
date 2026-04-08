@@ -234,6 +234,24 @@ class TestWebSocketRelay:
         relay._redis = None
         await relay.stop()
 
+    @pytest.mark.asyncio
+    async def test_start_schedules_background_listener(self, relay):
+        mock_task = MagicMock()
+        scheduled = []
+
+        def fake_create_task(coro):
+            scheduled.append(coro)
+            return mock_task
+
+        with patch("services.gateway.websocket_relay.asyncio.create_task", side_effect=fake_create_task) as create_task:
+            await relay.start()
+
+        create_task.assert_called_once()
+        assert relay._listener_task is mock_task
+        assert scheduled
+        for coro in scheduled:
+            coro.close()
+
 
 # ── Health Endpoint ───────────────────────────────────────────────────────────
 

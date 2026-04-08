@@ -100,6 +100,7 @@ class TestBuildMethod:
         assert ctx.current_regime == "unknown"
         assert ctx.account_equity == 10000.0
         assert ctx.scaling_tier == "small"
+        assert ctx.signal_explainability["available"] is False
 
     def test_regime_data_sets_current_regime(self, builder):
         ctx = builder.build(
@@ -203,6 +204,48 @@ class TestNormalizeBacktestMetrics:
         results = [_make_backtest_result(v) for v in [1, 2]]
         normalized = builder._normalize_backtest_metrics(results)
         assert len(normalized) == 2
+
+
+class TestNormalizeSignalExplainability:
+    def test_no_trade_records_returns_unavailable(self, builder):
+        summary = builder._normalize_signal_explainability([])
+        assert summary["available"] is False
+        assert summary["recent_trade_count"] == 0
+        assert summary["top_drivers"] == []
+
+    def test_aggregates_top_shap_drivers_from_trade_records(self, builder):
+        results = [
+            {
+                "strategy_version": 2,
+                "trade_records": [
+                    {
+                        "net_pnl": 120.0,
+                        "entry_signals": {
+                            "shap_top_features": [
+                                {"feature": "macd_hist", "shap_value": 0.31},
+                                {"feature": "rsi", "shap_value": 0.18},
+                            ]
+                        },
+                    },
+                    {
+                        "net_pnl": -40.0,
+                        "entry_signals": {
+                            "shap_top_features": [
+                                {"feature": "macd_hist", "shap_value": 0.22},
+                                {"feature": "vol_ratio", "shap_value": 0.15},
+                            ]
+                        },
+                    },
+                ],
+            }
+        ]
+        summary = builder._normalize_signal_explainability(results)
+        assert summary["available"] is True
+        assert summary["recent_trade_count"] == 2
+        assert summary["top_drivers"][0]["feature"] == "macd_hist"
+        assert summary["top_drivers"][0]["appearances"] == 2
+        assert summary["top_drivers"][0]["wins"] == 1
+        assert summary["top_drivers"][0]["losses"] == 1
 
 
 class TestNormalizeLivePerformance:

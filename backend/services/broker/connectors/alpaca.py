@@ -21,6 +21,7 @@ from alpaca.trading.requests import (
     LimitOrderRequest,
     MarketOrderRequest,
     StopLimitOrderRequest,
+    StopOrderRequest,
     TrailingStopOrderRequest,
 )
 from alpaca.trading.stream import TradingStream
@@ -45,6 +46,7 @@ SIDE_MAP = {OrderSide.BUY: AlpacaSide.BUY, OrderSide.SELL: AlpacaSide.SELL}
 TIF_MAP = {
     TimeInForce.DAY: AlpacaTIF.DAY,
     TimeInForce.GTC: AlpacaTIF.GTC,
+    TimeInForce.MOC: AlpacaTIF.CLS,
     TimeInForce.IOC: AlpacaTIF.IOC,
     TimeInForce.FOK: AlpacaTIF.FOK,
 }
@@ -58,6 +60,12 @@ STATUS_MAP = {
     "pending_new": OrderStatus.PENDING,
     "accepted": OrderStatus.SUBMITTED,
 }
+
+
+def _normalize_status_key(value: Any) -> str:
+    if hasattr(value, "value"):
+        return str(value.value)
+    return str(value)
 
 
 class AlpacaBrokerConnector:
@@ -123,6 +131,12 @@ class AlpacaBrokerConnector:
         Submit an order to Alpaca. Returns the broker order ID.
         Raises on any broker-side rejection.
         """
+        if order.time_in_force == TimeInForce.MOC:
+            if "/" in order.symbol:
+                raise ValueError("MOC orders are only supported for equities on Alpaca")
+            if order.type != OrderType.MARKET:
+                raise ValueError("MOC orders must be submitted as market orders")
+
         alpaca_side = SIDE_MAP[order.side]
         alpaca_tif = TIF_MAP.get(order.time_in_force, AlpacaTIF.DAY)
 
@@ -144,6 +158,18 @@ class AlpacaBrokerConnector:
                 side=alpaca_side,
                 time_in_force=alpaca_tif,
                 limit_price=float(order.limit_price),
+                client_order_id=order.client_order_id,
+            )
+
+        elif order.type == OrderType.STOP:
+            if not order.stop_price:
+                raise ValueError("Stop order requires stop_price")
+            request = StopOrderRequest(
+                symbol=order.symbol,
+                qty=float(order.quantity),
+                side=alpaca_side,
+                time_in_force=alpaca_tif,
+                stop_price=float(order.stop_price),
                 client_order_id=order.client_order_id,
             )
 
@@ -223,7 +249,7 @@ class AlpacaBrokerConnector:
         order = self._client.get_order_by_id(broker_order_id)
         return {
             "broker_order_id": str(order.id),
-            "status": STATUS_MAP.get(str(order.status), OrderStatus.PENDING),
+            "status": STATUS_MAP.get(_normalize_status_key(order.status), OrderStatus.PENDING),
             "filled_quantity": Decimal(str(order.filled_qty or 0)),
             "avg_fill_price": Decimal(str(order.filled_avg_price or 0)),
             "submitted_at": order.submitted_at,
@@ -257,4 +283,8 @@ class AlpacaBrokerConnector:
                 }
                 await on_fill_callback(fill_data)
 
-        await stream._run_forever()
+        # stream.run() is the public synchronous API for TradingStream.
+        # Run it in a thread pool so it does not block the asyncio event loop.
+        # Using the private stream._run_forever() breaks on alpaca-py SDK upgrades.
+        import asyncio as _asyncio
+        await _asyncio.get_event_loop().run_in_executor(None, stream.run)

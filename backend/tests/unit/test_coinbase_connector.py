@@ -185,6 +185,11 @@ class TestSubmitOrder:
         with pytest.raises(ValueError, match="limit_price"):
             connector.submit_order(order)
 
+    def test_moc_orders_rejected(self, connector):
+        order = _order(OrderType.MARKET, OrderSide.BUY, tif=TimeInForce.MOC)
+        with pytest.raises(ValueError, match="MOC orders are not supported on Coinbase"):
+            connector.submit_order(order)
+
     def test_unsupported_order_type_raises(self, connector):
         order = _order()
         order.type = OrderType.TRAILING_STOP

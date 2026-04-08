@@ -22,6 +22,7 @@ import aiohttp
 import websockets
 from websockets.exceptions import ConnectionClosed
 
+from core.alerts import dispatch_alert
 from core.config import get_settings
 from core.models.entities import (
     OrderBookLevel,
@@ -31,7 +32,7 @@ from core.models.entities import (
     UnifiedQuote,
 )
 from core.models.enums import DataProvider, OrderSide
-from core.utils.retry import exponential_backoff_retry
+from core.utils.retry import CircuitBreaker, CircuitState, exponential_backoff_retry
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -263,10 +264,21 @@ class AlpacaRESTClient:
     def __init__(self, paper: bool = False) -> None:
         self._base = settings.alpaca_paper_base_url if paper else settings.alpaca_base_url
         self._data_base = settings.alpaca_data_url
+        paper_key = settings.alpaca_paper_api_key.get_secret_value()
+        paper_secret = settings.alpaca_paper_api_secret.get_secret_value()
+        live_key = settings.alpaca_api_key.get_secret_value()
+        live_secret = settings.alpaca_api_secret.get_secret_value()
+        api_key = paper_key if paper and paper_key else live_key
+        api_secret = paper_secret if paper and paper_secret else live_secret
         self._headers = {
-            "APCA-API-KEY-ID": settings.alpaca_api_key.get_secret_value(),
-            "APCA-API-SECRET-KEY": settings.alpaca_api_secret.get_secret_value(),
+            "APCA-API-KEY-ID": api_key,
+            "APCA-API-SECRET-KEY": api_secret,
         }
+        self._circuit_breaker = CircuitBreaker(
+            failure_threshold=3,
+            recovery_timeout=60.0,
+            name=f"alpaca-rest-{'paper' if paper else 'live'}",
+        )
 
     @staticmethod
     def _is_crypto(symbol: str) -> bool:
@@ -286,6 +298,89 @@ class AlpacaRESTClient:
     def _normalize_timeframe(cls, timeframe: str) -> str:
         """Map shorthand timeframe codes to Alpaca's canonical format (e.g. '1D' → '1Day')."""
         return cls._TIMEFRAME_ALIASES.get(timeframe, timeframe)
+
+    @property
+    def circuit_breaker_state(self) -> str:
+        return self._circuit_breaker.state.value
+
+    def _credentials_configured(self) -> bool:
+        return bool(self._headers["APCA-API-KEY-ID"] and self._headers["APCA-API-SECRET-KEY"])
+
+    async def _request_json(
+        self,
+        session: aiohttp.ClientSession,
+        endpoint: str,
+        *,
+        params: dict | None = None,
+    ) -> dict:
+        if not self._circuit_breaker.call_allowed():
+            raise RuntimeError(
+                f"Alpaca REST circuit breaker is open for {self._circuit_breaker.name}; "
+                "calls are halted pending recovery timeout"
+            )
+
+        try:
+            async with session.get(endpoint, params=params) as resp:
+                resp.raise_for_status()
+                data = await resp.json()
+        except Exception as exc:
+            previous_state = self._circuit_breaker.state
+            self._circuit_breaker.record_failure()
+            if self._circuit_breaker.state == CircuitState.OPEN:
+                logger.critical(
+                    "Alpaca REST circuit breaker OPEN for %s after repeated failures; "
+                    "halting outbound API calls",
+                    self._circuit_breaker.name,
+                )
+                if previous_state != CircuitState.OPEN:
+                    await dispatch_alert(
+                        title="alpaca REST circuit breaker opened",
+                        message=(
+                            f"Alpaca REST circuit breaker opened for {self._circuit_breaker.name} "
+                            f"after repeated failures: {exc}"
+                        ),
+                        severity="critical",
+                        service="alpaca-rest",
+                        details={"endpoint": endpoint, "error": str(exc)},
+                        dedupe_key=f"alpaca-rest:{self._circuit_breaker.name}:open",
+                    )
+            logger.warning("Alpaca REST request failed for %s: %s", endpoint, exc)
+            raise
+
+        previous_state = self._circuit_breaker.state
+        self._circuit_breaker.record_success()
+        if previous_state in {CircuitState.OPEN, CircuitState.HALF_OPEN} and self._circuit_breaker.state == CircuitState.CLOSED:
+            await dispatch_alert(
+                title="alpaca REST circuit breaker recovered",
+                message=f"Alpaca REST circuit breaker recovered for {self._circuit_breaker.name}",
+                severity="info",
+                service="alpaca-rest",
+                details={"endpoint": endpoint},
+                dedupe_key=f"alpaca-rest:{self._circuit_breaker.name}:recovered",
+            )
+        return data
+
+    async def ping_data(self) -> dict[str, object]:
+        if not self._credentials_configured():
+            return {"status": "disabled", "reason": "credentials_missing"}
+
+        endpoint = f"{self._data_base}/v1beta1/news"
+        async with aiohttp.ClientSession(headers=self._headers) as session:
+            await self._request_json(session, endpoint, params={"limit": 1})
+        return {"status": "ok", "circuit_breaker": self.circuit_breaker_state}
+
+    async def ping_broker(self) -> dict[str, object]:
+        if not self._credentials_configured():
+            return {"status": "disabled", "reason": "credentials_missing"}
+
+        endpoint = f"{self._base}/v2/account"
+        async with aiohttp.ClientSession(headers=self._headers) as session:
+            account = await self._request_json(session, endpoint)
+        return {
+            "status": "ok",
+            "account_status": account.get("status", "unknown"),
+            "circuit_breaker": self.circuit_breaker_state,
+        }
 
     async def get_bars(
         self,
@@ -323,34 +418,32 @@ class AlpacaRESTClient:
         candles = []
         async with aiohttp.ClientSession(headers=self._headers) as session:
             while True:
-                async with session.get(endpoint, params=params) as resp:
-                    resp.raise_for_status()
-                    data = await resp.json()
+                data = await self._request_json(session, endpoint, params=params)
 
-                    if self._is_crypto(symbol):
-                        # Crypto response: {"bars": {"BTC/USD": [{...}, ...]}, ...}
-                        bars = (data.get("bars") or {}).get(symbol) or []
-                    else:
-                        bars = data.get("bars") or []
+                if self._is_crypto(symbol):
+                    # Crypto response: {"bars": {"BTC/USD": [{...}, ...]}, ...}
+                    bars = (data.get("bars") or {}).get(symbol) or []
+                else:
+                    bars = data.get("bars") or []
 
-                    for bar in bars:
-                        candles.append(UnifiedCandle(
-                            symbol=symbol,
-                            interval=timeframe,
-                            open=Decimal(str(bar["o"])),
-                            high=Decimal(str(bar["h"])),
-                            low=Decimal(str(bar["l"])),
-                            close=Decimal(str(bar["c"])),
-                            volume=Decimal(str(bar["v"])),
-                            vwap=Decimal(str(bar.get("vw", bar["c"]))),
-                            trade_count=bar.get("n"),
-                            timestamp=datetime.fromisoformat(bar["t"].replace("Z", "+00:00")),
-                            provider=DataProvider.ALPACA,
-                        ))
-                    next_token = data.get("next_page_token")
-                    if not next_token:
-                        break
-                    params["page_token"] = next_token
+                for bar in bars:
+                    candles.append(UnifiedCandle(
+                        symbol=symbol,
+                        interval=timeframe,
+                        open=Decimal(str(bar["o"])),
+                        high=Decimal(str(bar["h"])),
+                        low=Decimal(str(bar["l"])),
+                        close=Decimal(str(bar["c"])),
+                        volume=Decimal(str(bar["v"])),
+                        vwap=Decimal(str(bar.get("vw", bar["c"]))),
+                        trade_count=bar.get("n"),
+                        timestamp=datetime.fromisoformat(bar["t"].replace("Z", "+00:00")),
+                        provider=DataProvider.ALPACA,
+                    ))
+                next_token = data.get("next_page_token")
+                if not next_token:
+                    break
+                params["page_token"] = next_token
         return candles
 
     async def get_quotes(
@@ -370,20 +463,18 @@ class AlpacaRESTClient:
         }
         quotes = []
         async with aiohttp.ClientSession(headers=self._headers) as session:
-            async with session.get(endpoint, params=params) as resp:
-                resp.raise_for_status()
-                data = await resp.json()
-                for q in data.get("quotes", []):
-                    quotes.append(UnifiedQuote(
-                        symbol=symbol,
-                        exchange=q.get("ax", ""),
-                        bid_price=Decimal(str(q.get("bp", "0"))),
-                        bid_size=Decimal(str(q.get("bs", "0"))),
-                        ask_price=Decimal(str(q.get("ap", "0"))),
-                        ask_size=Decimal(str(q.get("as", "0"))),
-                        timestamp=datetime.fromisoformat(q["t"].replace("Z", "+00:00")),
-                        provider=DataProvider.ALPACA,
-                    ))
+            data = await self._request_json(session, endpoint, params=params)
+            for q in data.get("quotes", []):
+                quotes.append(UnifiedQuote(
+                    symbol=symbol,
+                    exchange=q.get("ax", ""),
+                    bid_price=Decimal(str(q.get("bp", "0"))),
+                    bid_size=Decimal(str(q.get("bs", "0"))),
+                    ask_price=Decimal(str(q.get("ap", "0"))),
+                    ask_size=Decimal(str(q.get("as", "0"))),
+                    timestamp=datetime.fromisoformat(q["t"].replace("Z", "+00:00")),
+                    provider=DataProvider.ALPACA,
+                ))
         return quotes
 
     async def get_news(
@@ -404,6 +495,4 @@ class AlpacaRESTClient:
             params["end"] = end.isoformat()
 
         async with aiohttp.ClientSession(headers=self._headers) as session:
-            async with session.get(endpoint, params=params) as resp:
-                resp.raise_for_status()
-                return await resp.json()
+            return await self._request_json(session, endpoint, params=params)

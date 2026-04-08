@@ -59,15 +59,21 @@ class TestSignup:
         self.session.rollback = AsyncMock()
         self.session.__aenter__ = AsyncMock(return_value=self.session)
         self.session.__aexit__ = AsyncMock(return_value=False)
+        self._patchers: list = []
+        yield
+        for p in self._patchers:
+            p.stop()
 
     def _client_with_no_existing_user(self):
-        with patch("services.gateway.routers.auth.UserRepository") as MockRepo:
-            repo_instance = MagicMock()
-            repo_instance.email_exists = AsyncMock(return_value=False)
-            repo_instance.add = AsyncMock(side_effect=lambda row: row)
-            MockRepo.return_value = repo_instance
-            app = _build_app(self.session)
-            return TestClient(app, raise_server_exceptions=False), MockRepo
+        patcher = patch("services.gateway.routers.auth.UserRepository")
+        MockRepo = patcher.start()
+        self._patchers.append(patcher)
+        repo_instance = MagicMock()
+        repo_instance.email_exists = AsyncMock(return_value=False)
+        repo_instance.add = AsyncMock(side_effect=lambda row: row)
+        MockRepo.return_value = repo_instance
+        app = _build_app(self.session)
+        return TestClient(app, raise_server_exceptions=False), MockRepo
 
     def test_signup_returns_201_with_token(self):
         client, _ = self._client_with_no_existing_user()

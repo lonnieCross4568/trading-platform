@@ -141,6 +141,7 @@ function bayesianJobFromApi(raw: Record<string, unknown>): BayesianJobStatus {
     bestParams: (raw['best_params'] as Record<string, unknown>) ?? {},
     bestMetrics: (raw['best_metrics'] as Record<string, number>) ?? {},
     parameterImportances: (raw['parameter_importances'] as Record<string, number>) ?? {},
+    validationMetrics: (raw['validation_metrics'] as Record<string, number>) ?? {},
     objectiveValue: Number(raw['objective_value'] ?? 0),
     aiAnalysis: String(raw['ai_analysis'] ?? ''),
     error: raw['error'] ? String(raw['error']) : null,

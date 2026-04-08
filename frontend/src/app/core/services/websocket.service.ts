@@ -10,8 +10,8 @@
  *   - Heartbeat / stale connection detection
  */
 import { Injectable, OnDestroy } from '@angular/core';
-import { BehaviorSubject, Observable, Subject, Subscription, timer } from 'rxjs';
-import { filter, map, share, takeUntil } from 'rxjs/operators';
+import { BehaviorSubject, Observable, Subject } from 'rxjs';
+import { filter, map, share } from 'rxjs/operators';
 import { environment } from '../../../environments/environment';
 import { TokenService } from '../auth/token.service';
 
@@ -94,8 +94,10 @@ export class WebSocketService implements OnDestroy {
    * Subscribe to one or more channels.
    * Returns an Observable that emits messages for ANY of the specified channels.
    */
-  channel<T = unknown>(channelPattern: string): Observable<WsMessage<T>> {
-    this.subscribe([channelPattern]);
+  channel<T = unknown>(channelPattern: string, autoSubscribe = true): Observable<WsMessage<T>> {
+    if (autoSubscribe) {
+      this.subscribe([channelPattern]);
+    }
     return this.messages$.pipe(
       filter(msg => this.matchesChannel(msg.channel, channelPattern)),
       map(msg => msg as WsMessage<T>),

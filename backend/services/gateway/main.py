@@ -4,6 +4,7 @@ Handles all REST endpoints and WebSocket relay for the Angular frontend.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
@@ -11,29 +12,121 @@ from typing import AsyncGenerator
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from sqlalchemy import text
 
 from core.config import get_settings
+from core.correlation_middleware import CorrelationIdMiddleware
+from core.db import engine
+from core.health import check_alpaca_broker, check_database, finalize_health_payload
+from core.logging import configure_logging
+from core.orm_models import (
+    AlertDeliveryRow,
+    LiveFillRow,
+    LivePortfolioSnapshotRow,
+    LiveRebalancePlanItemRow,
+    LiveRebalancePlanRow,
+    LiveStrategyGuardrailRow,
+    UserWorkspacePreferenceRow,
+)
+from .live_runtime_worker import LiveRuntimeWorker
 from .middleware.rate_limit import RateLimitMiddleware
-from .routers import ai, auth, backtests, market_data, portfolio, risk, strategies
+from .routers import ai, auth, backtests, live, market_data, portfolio, risk, strategies
 from .websocket_relay import WebSocketRelay
 
+configure_logging("gateway")
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
 relay = WebSocketRelay()
+live_runtime_worker = LiveRuntimeWorker()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator:
-    logger.info("AlgoTrade AI Gateway starting...")
+    logger.info("%s Gateway starting...", settings.app_name)
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            LivePortfolioSnapshotRow.metadata.create_all,
+            tables=[
+                LivePortfolioSnapshotRow.__table__,
+                LiveFillRow.__table__,
+                AlertDeliveryRow.__table__,
+                UserWorkspacePreferenceRow.__table__,
+                LiveRebalancePlanRow.__table__,
+                LiveRebalancePlanItemRow.__table__,
+                LiveStrategyGuardrailRow.__table__,
+            ],
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE live_strategy_guardrails "
+                "ADD COLUMN IF NOT EXISTS auto_stage_rebalance_plans BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE live_strategy_guardrails "
+                "ADD COLUMN IF NOT EXISTS max_daily_loss_pct NUMERIC"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE live_strategy_guardrails "
+                "ADD COLUMN IF NOT EXISTS max_position_size_pct NUMERIC"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE live_strategy_guardrails "
+                "ADD COLUMN IF NOT EXISTS max_positions INTEGER"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE live_strategy_guardrails "
+                "ADD COLUMN IF NOT EXISTS block_after_hours_equity_rebalance BOOLEAN NOT NULL DEFAULT TRUE"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE live_rebalance_plans "
+                "ADD COLUMN IF NOT EXISTS queued_at TIMESTAMPTZ"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE live_rebalance_plans "
+                "ADD COLUMN IF NOT EXISTS queued_for_release_at TIMESTAMPTZ"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE live_rebalance_plans "
+                "ADD COLUMN IF NOT EXISTS released_at TIMESTAMPTZ"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE live_rebalance_plans "
+                "ADD COLUMN IF NOT EXISTS release_error TEXT"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE alert_deliveries "
+                "ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()"
+            )
+        )
     await relay.start()
+    await live_runtime_worker.start()
     yield
-    logger.info("AlgoTrade AI Gateway shutting down...")
+    logger.info("%s Gateway shutting down...", settings.app_name)
+    await live_runtime_worker.stop()
     await relay.stop()
 
 
 app = FastAPI(
-    title="AlgoTrade AI",
+    title=settings.app_name,
     description="Production algorithmic trading platform API",
     version="1.0.0",
     lifespan=lifespan,
@@ -52,12 +145,14 @@ app.add_middleware(
 )
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(RateLimitMiddleware, requests_per_minute=300)
+app.add_middleware(CorrelationIdMiddleware)
 
 # ── Routers ─────────────────────────────────────────────────────────────────
 
 app.include_router(auth.router, prefix="/api/v1/auth", tags=["auth"])
 app.include_router(strategies.router, prefix="/api/v1/strategies", tags=["strategies"])
 app.include_router(backtests.router, prefix="/api/v1/backtests", tags=["backtests"])
+app.include_router(live.router, prefix="/api/v1/live", tags=["live"])
 app.include_router(market_data.router, prefix="/api/v1/market-data", tags=["market-data"])
 app.include_router(portfolio.router, prefix="/api/v1/portfolio", tags=["portfolio"])
 app.include_router(risk.router, prefix="/api/v1/risk", tags=["risk"])
@@ -130,8 +225,17 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
 @app.get("/health")
 async def health() -> dict:
-    return {
-        "status": "ok",
-        "environment": settings.environment,
-        "live_trading_enabled": settings.live_trading_enabled,
-    }
+    db_check, broker_check = await asyncio.gather(
+        check_database(),
+        check_alpaca_broker(paper=not settings.live_trading_enabled),
+    )
+    return await finalize_health_payload(
+        "gateway",
+        {
+            "database": db_check,
+            "broker": broker_check,
+            "live_runtime_worker": live_runtime_worker.snapshot(),
+        },
+        environment=settings.environment,
+        live_trading_enabled=settings.live_trading_enabled,
+    )

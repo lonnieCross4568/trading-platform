@@ -5,7 +5,7 @@ into a structured, normalized context object.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 @dataclass
@@ -23,6 +23,11 @@ class AnalysisContext:
     live_performance: dict[str, Any]
     regime_context: dict[str, Any]
     order_book_stats: dict[str, Any]
+    signal_explainability: dict[str, Any] = field(default_factory=lambda: {
+        "available": False,
+        "recent_trade_count": 0,
+        "top_drivers": [],
+    })
 
 
 class ContextBuilder:
@@ -56,6 +61,7 @@ class ContextBuilder:
             live_performance=self._normalize_live_performance(live_performance),
             regime_context=self._normalize_regime(regime_data or {}),
             order_book_stats=self._normalize_order_book(order_book_data or {}),
+            signal_explainability=self._normalize_signal_explainability(backtest_results),
         )
 
     def _extract_parameters(self, config: dict) -> dict[str, Any]:
@@ -105,10 +111,11 @@ class ContextBuilder:
                 result[full_key] = v
         return result
 
-    def _normalize_backtest_metrics(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _normalize_backtest_metrics(self, results: list) -> list[dict[str, Any]]:
         """Normalize last 3 backtest results into a compact summary."""
         normalized = []
-        for result in results[-3:]:
+        for raw in results[-3:]:
+            result = raw.model_dump() if hasattr(raw, "model_dump") else raw
             m = result.get("metrics") or {}
             cfg = result.get("config") or {}
             period = (
@@ -130,6 +137,90 @@ class ContextBuilder:
                 "commission_drag_pct": m.get("commission_drag_pct", 0.0),
             })
         return normalized
+
+    @staticmethod
+    def _trade_records_from_result(raw: Any) -> list[dict[str, Any]]:
+        result = raw.model_dump() if hasattr(raw, "model_dump") else raw
+        trade_records = result.get("trade_records") or []
+        if not isinstance(trade_records, list):
+            return []
+        return [trade for trade in trade_records if isinstance(trade, dict)]
+
+    def _normalize_signal_explainability(self, results: list[Any]) -> dict[str, Any]:
+        feature_stats: dict[str, dict[str, Any]] = {}
+        explained_trade_count = 0
+
+        for raw in results[-3:]:
+            for trade in self._trade_records_from_result(raw)[-25:]:
+                entry_signals = trade.get("entry_signals") or {}
+                if not isinstance(entry_signals, dict):
+                    continue
+                top_features = entry_signals.get("shap_top_features") or []
+                if not isinstance(top_features, list) or not top_features:
+                    continue
+
+                explained_trade_count += 1
+                try:
+                    net_pnl = float(trade.get("net_pnl", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    net_pnl = 0.0
+
+                for item in top_features:
+                    if not isinstance(item, dict):
+                        continue
+                    feature = str(item.get("feature", "")).strip()
+                    if not feature:
+                        continue
+                    try:
+                        abs_shap = abs(float(item.get("abs_shap_value", item.get("shap_value", 0.0)) or 0.0))
+                    except (TypeError, ValueError):
+                        abs_shap = 0.0
+
+                    stat = feature_stats.setdefault(feature, {
+                        "feature": feature,
+                        "appearances": 0,
+                        "total_abs_shap": 0.0,
+                        "total_trade_net_pnl": 0.0,
+                        "wins": 0,
+                        "losses": 0,
+                    })
+                    stat["appearances"] += 1
+                    stat["total_abs_shap"] += abs_shap
+                    stat["total_trade_net_pnl"] += net_pnl
+                    if net_pnl > 0:
+                        stat["wins"] += 1
+                    elif net_pnl < 0:
+                        stat["losses"] += 1
+
+        if not feature_stats:
+            return {
+                "available": False,
+                "recent_trade_count": 0,
+                "top_drivers": [],
+            }
+
+        top_drivers = []
+        ranked = sorted(
+            feature_stats.values(),
+            key=lambda item: (item["appearances"], item["total_abs_shap"]),
+            reverse=True,
+        )
+        for item in ranked[:5]:
+            appearances = max(int(item["appearances"]), 1)
+            top_drivers.append({
+                "feature": item["feature"],
+                "appearances": appearances,
+                "avg_abs_shap": item["total_abs_shap"] / appearances,
+                "avg_trade_net_pnl": item["total_trade_net_pnl"] / appearances,
+                "wins": int(item["wins"]),
+                "losses": int(item["losses"]),
+            })
+
+        return {
+            "available": True,
+            "recent_trade_count": explained_trade_count,
+            "top_drivers": top_drivers,
+        }
 
     def _normalize_live_performance(self, perf: dict[str, Any]) -> dict[str, Any]:
         """Normalize live performance data, focusing on last 30 days."""

@@ -12,12 +12,14 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     # ── App ──────────────────────────────────────────────────────────────────
-    app_name: str = "AlgoTrade AI"
+    app_name: str = "VectorAlpha"
     environment: Literal["development", "staging", "production"] = "development"
     debug: bool = False
     secret_key: SecretStr = Field(..., description="JWT signing key")
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60
+    log_level: str = "INFO"
+    correlation_id_header_name: str = "X-Correlation-ID"
 
     # ── Database ─────────────────────────────────────────────────────────────
     postgres_dsn: SecretStr = Field(
@@ -41,6 +43,18 @@ class Settings(BaseSettings):
     azure_storage_container_backtests: str = "backtest-artifacts"
     azure_key_vault_url: str = ""
     applicationinsights_connection: SecretStr = SecretStr("")
+
+    # ── Alerting ──────────────────────────────────────────────────────────────
+    alerting_enabled: bool = True
+    alert_webhook_url: SecretStr = SecretStr("")
+    alert_sms_enabled: bool = False
+    alert_sms_provider: Literal["azure_communication_services"] = "azure_communication_services"
+    alert_sms_to: str = ""
+    alert_sms_from: str = ""
+    alert_cooldown_seconds: int = 300
+    alert_request_timeout_seconds: float = 5.0
+    acs_connection_string: SecretStr = Field(default=SecretStr(""), validation_alias="ACS_CONNECTION_STRING")
+    azure_communication_services_connection_string: SecretStr = SecretStr("")
 
     # ── Alpaca (Algo Trader Plus) ─────────────────────────────────────────────
     # Keys are stored in Key Vault; these env vars reference the vault secret names
@@ -81,6 +95,7 @@ class Settings(BaseSettings):
 
     # ── Feature flags ─────────────────────────────────────────────────────────
     live_trading_enabled: bool = False   # Disabled by default — must be explicitly enabled
+    live_runtime_worker_enabled: bool = True
     crypto_enabled: bool = True
     ai_auto_apply_enabled: bool = False  # AI never auto-applies without explicit opt-in
     news_sentiment_enabled: bool = True
@@ -88,10 +103,16 @@ class Settings(BaseSettings):
 
     # ── Performance ───────────────────────────────────────────────────────────
     backtest_max_workers: int = 4
+    backtest_task_queue_enabled: bool = False
+    backtest_task_queue_name: str = "backtests"
+    backtest_task_queue_timeout_seconds: int = 1800
+    backtest_task_poll_interval_seconds: float = 0.5
     ws_reconnect_max_retries: int = 10
     ws_reconnect_base_delay_seconds: float = 1.0
     ws_reconnect_max_delay_seconds: float = 60.0
     stale_data_threshold_seconds: float = 30.0
+    live_runtime_poll_interval_seconds: float = 60.0
+    portfolio_reporting_timezone: str = "America/Chicago"
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "case_sensitive": False, "extra": "ignore"}
 

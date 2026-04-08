@@ -5,11 +5,15 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
+import re
+
 import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, status
 from jose import jwt
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 from core.config import get_settings
 from core.db import get_db
@@ -28,10 +32,24 @@ class SignupRequest(BaseModel):
     name: str
     password: str
 
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        if not _EMAIL_RE.match(v):
+            raise ValueError("Invalid email address")
+        return v
+
 
 class LoginRequest(BaseModel):
     email: str
     password: str
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        if not _EMAIL_RE.match(v):
+            raise ValueError("Invalid email address")
+        return v
 
 
 class TokenResponse(BaseModel):

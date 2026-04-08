@@ -127,7 +127,8 @@ class TestShortPositions:
         assert len(p.closed_trades) == 1
         trade = p.closed_trades[0]
         assert trade.net_pnl == Decimal("100")   # (100-90)*10
-        assert trade.side == OrderSide.SELL       # entry side was SELL (short)
+        assert trade.side == OrderSide.SELL
+        assert trade.exit_side == OrderSide.BUY
 
     def test_short_cover_pnl_loss(self):
         p = BacktestPortfolio(initial_cash=Decimal("10000"))
@@ -269,3 +270,41 @@ class TestStopTriggers:
         p = self._portfolio_with_long()  # sl=None, tp=None
         sigs = p.check_stop_triggers("SPY", Decimal("50"), Decimal("50"), Decimal("50"), TS)
         assert sigs == []
+
+
+# ── TradeRecord.direction convention tests ───────────────────────────────────
+
+class TestTradeRecordSide:
+    """LOGIC-04: side reflects trade direction; exit_side reflects close action."""
+
+    def test_long_close_records_buy_direction_and_sell_exit(self):
+        """Closing a long via SELL fill → side=BUY, exit_side=SELL."""
+        p = BacktestPortfolio(initial_cash=Decimal("10000"))
+        p.apply_fill(_fill(side=OrderSide.BUY, qty="10", price="100"))
+        p.apply_fill(_fill(side=OrderSide.SELL, qty="10", price="110", ts=TS2))
+        assert p.closed_trades[0].side == OrderSide.BUY
+        assert p.closed_trades[0].exit_side == OrderSide.SELL
+
+    def test_short_cover_records_sell_direction_and_buy_exit(self):
+        """Covering a short via BUY fill → side=SELL, exit_side=BUY."""
+        p = BacktestPortfolio(initial_cash=Decimal("10000"))
+        p.apply_fill(_fill(side=OrderSide.SELL, qty="10", price="100"))
+        p.apply_fill(_fill(side=OrderSide.BUY, qty="10", price="90", ts=TS2))
+        assert p.closed_trades[0].side == OrderSide.SELL
+        assert p.closed_trades[0].exit_side == OrderSide.BUY
+
+    def test_force_close_long_preserves_buy_direction(self):
+        """close_position() on a long preserves direction and records exit action."""
+        p = BacktestPortfolio(initial_cash=Decimal("10000"))
+        p.apply_fill(_fill(side=OrderSide.BUY, qty="10", price="100"))
+        p.close_position("SPY", Decimal("105"), TS2, reason="backtest_end")
+        assert p.closed_trades[0].side == OrderSide.BUY
+        assert p.closed_trades[0].exit_side == OrderSide.SELL
+
+    def test_force_close_short_preserves_sell_direction(self):
+        """close_position() on a short preserves direction and records exit action."""
+        p = BacktestPortfolio(initial_cash=Decimal("10000"))
+        p.apply_fill(_fill(side=OrderSide.SELL, qty="10", price="100"))
+        p.close_position("SPY", Decimal("90"), TS2, reason="backtest_end")
+        assert p.closed_trades[0].side == OrderSide.SELL
+        assert p.closed_trades[0].exit_side == OrderSide.BUY

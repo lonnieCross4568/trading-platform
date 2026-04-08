@@ -144,7 +144,7 @@ class TestPosition:
 
     def test_pnl_pct_positive(self):
         pos = self._make_position()
-        assert abs(pos.pnl_pct - pytest.approx(6.667, abs=0.01)) < 0.01
+        assert pos.pnl_pct == pytest.approx(6.667, abs=0.01)
 
     def test_pnl_pct_zero_avg_cost(self):
         from core.models.entities import Position

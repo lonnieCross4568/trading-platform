@@ -46,6 +46,7 @@ class RSIMeanReversionStrategy(BaseStrategy):
         sym = candle.symbol
         if sym not in self._indicators:
             return
+        self._record_entry_filter_bar(candle)
         self._indicators[sym]["rsi"].update(float(candle.close))
         self._indicators[sym]["atr"].update(float(candle.high), float(candle.low), float(candle.close))
 
@@ -73,15 +74,20 @@ class RSIMeanReversionStrategy(BaseStrategy):
         rsi_exit_threshold = exit_cfg.get("rsi_exit", {}).get("exit_above", 55)
 
         # ── Exit: RSI reverted to neutral ─────────────────────────────────
-        if sym in self._open_positions and rsi_val > rsi_exit_threshold:
+        if sym in self._open_positions:
             pos = self._open_positions[sym]
-            signals.append(self._make_exit_signal(
-                symbol=sym,
-                quantity=Decimal(str(pos["quantity"])),
-                timestamp=event.timestamp,
-                reason="rsi_exit",
-            ))
-            return signals
+            if pos.get("scale_out_enabled") and not self.is_backtest:
+                managed_signals = self._check_managed_protection_exits(sym, candle, event.timestamp)
+                if managed_signals:
+                    return managed_signals
+            if rsi_val > rsi_exit_threshold:
+                signals.append(self._make_exit_signal(
+                    symbol=sym,
+                    quantity=Decimal(str(pos["quantity"])),
+                    timestamp=event.timestamp,
+                    reason="rsi_exit",
+                ))
+                return signals
 
         # ── Entry: RSI oversold ───────────────────────────────────────────
         if sym in self._open_positions:
@@ -124,11 +130,17 @@ class RSIMeanReversionStrategy(BaseStrategy):
         # Build entry signal with context
         context = {
             "rsi": round(rsi_val, 2),
+            "rsi_entry_threshold": round(float(rsi_threshold), 2),
+            "entry_signal_quality": round(
+                max(0.0, min(1.0, (float(rsi_threshold) - rsi_val) / max(float(rsi_threshold), 1.0))),
+                4,
+            ),
             "atr": round(atr_val, 4),
             "obi": round(self._get_obi(sym) or 0.0, 3),
             "news_sentiment": round(self._get_news_filter_score(sym), 3),
             "entry_reason": "rsi_oversold",
         }
+        context.update(self._entry_protection_context(close, atr_val, exit_cfg))
 
         signals.append(self._make_entry_signal(
             symbol=sym,
@@ -136,7 +148,35 @@ class RSIMeanReversionStrategy(BaseStrategy):
             timestamp=event.timestamp,
             context=context,
         ))
-        return signals
+        return self._filter_entry_signals(signals, event.timestamp)
+
+    @staticmethod
+    def _entry_protection_context(
+        entry_price: float,
+        atr: float,
+        exit_cfg: dict[str, Any],
+    ) -> dict[str, float]:
+        context: dict[str, float] = {}
+
+        stop_cfg = exit_cfg.get("stop_loss", {})
+        if isinstance(stop_cfg, dict):
+            stop_type = str(stop_cfg.get("type", "percent")).strip().lower()
+            if stop_type == "atr_based":
+                atr_mult = float(stop_cfg.get("atr_multiplier", 1.5))
+                if atr > 0 and atr_mult > 0:
+                    context["sl_price"] = round(entry_price - atr * atr_mult, 8)
+            else:
+                pct = float(stop_cfg.get("value", stop_cfg.get("min_stop_percent", 1.0))) / 100
+                if pct > 0:
+                    context["sl_price"] = round(entry_price * (1 - pct), 8)
+
+        tp_cfg = exit_cfg.get("take_profit", {})
+        if isinstance(tp_cfg, dict) and tp_cfg:
+            tp_pct = float(tp_cfg.get("value", tp_cfg.get("percent", 1.5))) / 100
+            if tp_pct > 0:
+                context["tp_price"] = round(entry_price * (1 + tp_pct), 8)
+
+        return context
 
     def _compute_quantity(
         self,
@@ -153,7 +193,9 @@ class RSIMeanReversionStrategy(BaseStrategy):
 
         risk_amount = account_equity * risk_pct
 
-        if sizing_method == "volatility_adjusted" and atr > 0:
+        if sizing_method == "volatility_adjusted" and atr <= 0:
+            return 0
+        if sizing_method == "volatility_adjusted":
             atr_mult = self.config.get("exit_rules", {}).get("stop_loss", {}).get("atr_multiplier", 1.5)
             stop_distance = atr * atr_mult
             shares = int(risk_amount / stop_distance) if stop_distance > 0 else 0

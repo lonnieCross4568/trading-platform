@@ -5,109 +5,185 @@ import { RouterLink } from '@angular/router';
 import { Store } from '@ngrx/store';
 import { login } from '../../store/auth/auth.actions';
 import { selectAuthLoading, selectAuthError } from '../../store/auth/auth.selectors';
+import { AppIconComponent } from '../../shared/ui/app-icon.component';
 
 @Component({
   selector: 'app-login',
   standalone: true,
-  imports: [CommonModule, ReactiveFormsModule, RouterLink],
+  imports: [CommonModule, ReactiveFormsModule, RouterLink, AppIconComponent],
   template: `
     <div class="auth-page">
-      <div class="auth-card">
-        <div class="auth-logo">
-          <span class="logo-text">AlgoTrade AI</span>
-        </div>
-        <h1 class="auth-title">Sign in</h1>
+      <div class="auth-layout">
+        <section class="auth-hero">
+          <div class="brand-mark">
+            <app-icon name="spark" [size]="20"></app-icon>
+          </div>
+          <p class="auth-eyebrow">VectorAlpha</p>
+          <h1>Trade with research, execution, and reporting in one workspace.</h1>
+          <p class="auth-copy">
+            VectorAlpha keeps market context, strategy controls, backtests, and portfolio
+            analytics connected so serious trading workflows stay fast.
+          </p>
 
-        @if (error$ | async; as error) {
-          <div class="alert alert-error">{{ error }}</div>
-        }
+          <div class="feature-list">
+            <div class="feature-row"><span></span> Live workspace with watchlist, chart, order ticket, and alerts</div>
+            <div class="feature-row"><span></span> Strategy management and AI recommendation review</div>
+            <div class="feature-row"><span></span> Backtesting, reporting, and risk-aware portfolio monitoring</div>
+          </div>
+        </section>
 
-        <form [formGroup]="form" (ngSubmit)="submit()" class="auth-form">
-          <div class="form-field">
-            <label for="email">Email</label>
-            <input
-              id="email"
-              type="email"
-              formControlName="email"
-              placeholder="you@example.com"
-              autocomplete="email"
-            />
-            @if (form.get('email')?.invalid && form.get('email')?.touched) {
-              <span class="field-error">Valid email required</span>
-            }
+        <section class="auth-card">
+          <div class="auth-logo">
+            <span class="logo-text">Welcome back</span>
+            <p>Sign in to continue into your trading workspace.</p>
           </div>
 
-          <div class="form-field">
-            <label for="password">Password</label>
-            <input
-              id="password"
-              type="password"
-              formControlName="password"
-              placeholder="••••••••"
-              autocomplete="current-password"
-            />
-            @if (form.get('password')?.invalid && form.get('password')?.touched) {
-              <span class="field-error">Password required</span>
-            }
-          </div>
+          @if (error$ | async; as error) {
+            <div class="alert alert-error">{{ error }}</div>
+          }
 
-          <button
-            type="submit"
-            class="btn btn-primary"
-            [disabled]="form.invalid || (loading$ | async)"
-          >
-            @if (loading$ | async) {
-              <span class="spinner"></span> Signing in…
-            } @else {
-              Sign in
-            }
-          </button>
-        </form>
+          <form [formGroup]="form" (ngSubmit)="submit()" class="auth-form">
+            <div class="form-field">
+              <label for="email">Email</label>
+              <input
+                id="email"
+                type="email"
+                formControlName="email"
+                placeholder="you@example.com"
+                autocomplete="email"
+              />
+              @if (form.get('email')?.invalid && form.get('email')?.touched) {
+                <span class="field-error">Valid email required</span>
+              }
+            </div>
 
-        <p class="auth-footer">
-          Don't have an account?
-          <a routerLink="/signup">Create one</a>
-        </p>
+            <div class="form-field">
+              <label for="password">Password</label>
+              <input
+                id="password"
+                type="password"
+                formControlName="password"
+                placeholder="••••••••"
+                autocomplete="current-password"
+              />
+              @if (form.get('password')?.invalid && form.get('password')?.touched) {
+                <span class="field-error">Password required</span>
+              }
+            </div>
+
+            <button
+              type="submit"
+              class="btn btn-primary"
+              [disabled]="form.invalid || (loading$ | async)"
+            >
+              @if (loading$ | async) {
+                <span class="spinner"></span> Signing in…
+              } @else {
+                Sign in
+              }
+            </button>
+          </form>
+
+          <p class="auth-footer">
+            Don't have an account?
+            <a routerLink="/signup">Create one</a>
+          </p>
+        </section>
       </div>
     </div>
   `,
   styles: [`
     .auth-page {
       min-height: 100vh;
-      display: flex;
       align-items: center;
+      display: flex;
       justify-content: center;
-      background: #0d1117;
-      padding: 1rem;
+      padding: 1.5rem;
+    }
+    .auth-layout {
+      display: grid;
+      gap: 1rem;
+      grid-template-columns: minmax(0, 1.15fr) minmax(22rem, 26rem);
+      max-width: 72rem;
+      width: 100%;
+    }
+    .auth-hero,
+    .auth-card {
+      background: linear-gradient(180deg, color-mix(in srgb, var(--surface-2) 92%, transparent), color-mix(in srgb, var(--surface-3) 88%, transparent));
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-xl);
+      box-shadow: var(--shadow-soft);
+    }
+    .auth-hero {
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+      justify-content: center;
+      padding: 2rem;
+    }
+    .brand-mark {
+      align-items: center;
+      background: var(--brand-mark-background);
+      border: 1px solid var(--brand-mark-border);
+      border-radius: 1rem;
+      color: var(--accent-300);
+      display: inline-flex;
+      height: 2.9rem;
+      justify-content: center;
+      width: 2.9rem;
+    }
+    .auth-eyebrow {
+      color: var(--accent-300);
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+    .auth-hero h1 {
+      font-size: clamp(2rem, 1.5rem + 1vw, 3.1rem);
+      max-width: 14ch;
+    }
+    .auth-copy {
+      color: var(--text-muted);
+      max-width: 52ch;
+    }
+    .feature-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      margin-top: 0.5rem;
+    }
+    .feature-row {
+      align-items: center;
+      color: var(--text-main);
+      display: flex;
+      gap: 0.75rem;
+    }
+    .feature-row span {
+      background: var(--positive-300);
+      border-radius: 999px;
+      height: 0.45rem;
+      width: 0.45rem;
     }
     .auth-card {
-      background: #161b22;
-      border: 1px solid #30363d;
-      border-radius: 8px;
       padding: 2rem;
-      width: 100%;
-      max-width: 400px;
     }
-    .auth-logo {
-      text-align: center;
-      margin-bottom: 1.5rem;
+    .auth-logo p {
+      color: var(--text-muted);
+      margin-top: 0.4rem;
     }
     .logo-text {
-      font-size: 1.25rem;
-      font-weight: 700;
-      color: #58a6ff;
-      letter-spacing: 0.5px;
-    }
-    .auth-title {
-      font-size: 1.25rem;
-      font-weight: 600;
-      color: #e6edf3;
-      margin-bottom: 1.25rem;
+      color: var(--text-strong);
+      display: block;
+      font-size: 1.6rem;
+      font-weight: 650;
+      letter-spacing: -0.03em;
     }
     .auth-form {
       display: flex;
       flex-direction: column;
       gap: 1rem;
+      margin-bottom: 1.5rem;
     }
     .form-field {
       display: flex;
@@ -116,48 +192,47 @@ import { selectAuthLoading, selectAuthError } from '../../store/auth/auth.select
     }
     label {
       font-size: 0.875rem;
-      color: #c9d1d9;
+      color: var(--text-main);
       font-weight: 500;
     }
     input {
-      background: #0d1117;
-      border: 1px solid #30363d;
-      border-radius: 6px;
-      color: #e6edf3;
+      background: color-mix(in srgb, var(--surface-4) 78%, transparent);
+      border: 1px solid var(--border-subtle);
+      border-radius: 1rem;
+      color: var(--text-strong);
       font-size: 0.9375rem;
-      padding: 0.5rem 0.75rem;
+      padding: 0.8rem 0.95rem;
       width: 100%;
       transition: border-color 0.15s;
       &:focus {
         outline: none;
-        border-color: #58a6ff;
+        border-color: color-mix(in srgb, var(--accent-400) 42%, transparent);
       }
     }
     .field-error {
       font-size: 0.75rem;
-      color: #f85149;
+      color: var(--negative-300);
     }
     .btn {
-      border: none;
-      border-radius: 6px;
+      border: 1px solid color-mix(in srgb, var(--accent-300) 32%, transparent);
+      border-radius: 999px;
       cursor: pointer;
       font-size: 0.9375rem;
       font-weight: 600;
-      padding: 0.625rem 1rem;
+      padding: 0.75rem 1rem;
       transition: opacity 0.15s;
       &:disabled { opacity: 0.5; cursor: not-allowed; }
     }
     .btn-primary {
-      background: #238636;
-      color: #fff;
+      background: linear-gradient(135deg, var(--accent-500), var(--accent-400));
+      color: var(--accent-contrast);
       margin-top: 0.5rem;
-      &:hover:not(:disabled) { background: #2ea043; }
     }
     .alert-error {
-      background: rgba(248, 81, 73, 0.1);
-      border: 1px solid rgba(248, 81, 73, 0.4);
-      border-radius: 6px;
-      color: #f85149;
+      background: rgba(217, 78, 99, 0.12);
+      border: 1px solid rgba(255, 127, 143, 0.24);
+      border-radius: var(--radius-md);
+      color: var(--negative-300);
       font-size: 0.875rem;
       margin-bottom: 1rem;
       padding: 0.625rem 0.875rem;
@@ -175,11 +250,15 @@ import { selectAuthLoading, selectAuthError } from '../../store/auth/auth.select
     }
     @keyframes spin { to { transform: rotate(360deg); } }
     .auth-footer {
-      color: #8b949e;
+      color: var(--text-muted);
       font-size: 0.875rem;
       margin-top: 1.25rem;
-      text-align: center;
-      a { color: #58a6ff; }
+      a { color: var(--accent-300); }
+    }
+    @media (max-width: 960px) {
+      .auth-layout {
+        grid-template-columns: 1fr;
+      }
     }
   `],
 })

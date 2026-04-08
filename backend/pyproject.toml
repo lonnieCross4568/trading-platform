@@ -25,6 +25,7 @@ dependencies = [
 
     # Caching
     "redis[hiredis]>=5.0.0",
+    "celery[redis]>=5.4.0",
 
     # HTTP clients
     "aiohttp>=3.9.0",
@@ -48,15 +49,18 @@ dependencies = [
     "scikit-learn>=1.4.0",
     "xgboost>=2.0.0",
     "lightgbm>=4.0.0",
+    "shap>=0.46.0",
 
     # Azure SDK
     "azure-servicebus>=7.11.0",
     "azure-storage-blob>=12.19.0",
     "azure-keyvault-secrets>=4.7.0",
     "azure-identity>=1.15.0",
+    "azure-communication-sms>=1.0.1",
 
     # Utilities
     "python-jose[cryptography]>=3.3.0",
+    "python-json-logger>=2.0.7",
     "passlib[bcrypt]>=1.7.4",
     "python-multipart>=0.0.6",
     "structlog>=24.1.0",

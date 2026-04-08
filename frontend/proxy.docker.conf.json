@@ -1,0 +1,15 @@
+{
+  "/api": {
+    "target": "http://gateway:8000",
+    "secure": false,
+    "changeOrigin": true,
+    "logLevel": "info"
+  },
+  "/ws": {
+    "target": "http://gateway:8000",
+    "secure": false,
+    "ws": true,
+    "changeOrigin": true,
+    "logLevel": "info"
+  }
+}

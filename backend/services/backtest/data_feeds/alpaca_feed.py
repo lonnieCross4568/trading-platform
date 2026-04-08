@@ -3,13 +3,19 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from core.config import get_settings
 from core.models.entities import UnifiedCandle, UnifiedOrderBook
 from services.market_data.providers.alpaca import AlpacaRESTClient
+
+_settings = get_settings()
 
 
 class AlpacaHistoricalFeed:
     def __init__(self) -> None:
-        self._client = AlpacaRESTClient(paper=False)
+        # Respect the paper/live setting from environment rather than hardcoding paper=False.
+        # Historical data access uses the same API key routing as other broker calls.
+        paper = not _settings.live_trading_enabled
+        self._client = AlpacaRESTClient(paper=paper)
 
     async def get_bars(
         self,

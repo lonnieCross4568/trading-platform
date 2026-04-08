@@ -62,6 +62,7 @@ class SMAcrossoverStrategy(BaseStrategy):
         sym = candle.symbol
         if sym not in self._indicators:
             return
+        self._record_entry_filter_bar(candle)
         close = float(candle.close)
         self._indicators[sym]["fast_sma"].update(close)
         self._indicators[sym]["slow_sma"].update(close)
@@ -91,6 +92,12 @@ class SMAcrossoverStrategy(BaseStrategy):
         # Exits checked before entries
         if sym in self._open_positions:
             pos = self._open_positions[sym]
+            if pos.get("scale_out_enabled") and not self.is_backtest:
+                managed_signals = self._check_managed_protection_exits(sym, candle, event.timestamp)
+                if managed_signals:
+                    self._prev_fast[sym] = fast_val
+                    self._prev_slow[sym] = slow_val
+                    return managed_signals
             reason = self._check_exits(sym, price, pos, event.timestamp)
             if reason:
                 signals.append(self._make_exit_signal(
@@ -112,6 +119,10 @@ class SMAcrossoverStrategy(BaseStrategy):
                 if len(self._open_positions) < max_pos and self._passes_entry_filters(sym):
                     qty = self._compute_quantity(sym, price)
                     if qty > 0:
+                        entry_signal_quality = max(
+                            0.0,
+                            min(1.0, (abs(fast_val - slow_val) / price) / 0.02),
+                        ) if price > 0 else 0.0
                         signals.append(self._make_entry_signal(
                             symbol=sym,
                             quantity=Decimal(str(qty)),
@@ -120,6 +131,8 @@ class SMAcrossoverStrategy(BaseStrategy):
                                 "fast_sma": round(fast_val, 4),
                                 "slow_sma": round(slow_val, 4),
                                 "entry_reason": "golden_cross",
+                                "entry_signal_quality": round(entry_signal_quality, 4),
+                                **self._entry_protection_context(sym, price),
                             },
                         ))
 
@@ -134,7 +147,29 @@ class SMAcrossoverStrategy(BaseStrategy):
 
         self._prev_fast[sym] = fast_val
         self._prev_slow[sym] = slow_val
-        return signals
+        return self._filter_entry_signals(signals, event.timestamp)
+
+    def _entry_protection_context(self, symbol: str, entry_price: float) -> dict[str, float]:
+        context: dict[str, float] = {}
+
+        stop_cfg = self._cfg("exitRules", "stopLoss", default={})
+        if isinstance(stop_cfg, dict):
+            stop_type = str(stop_cfg.get("type", "percent")).strip().lower()
+            if stop_type == "atr_based":
+                atr: ATR = self._indicators[symbol]["atr"]
+                if atr.ready and atr.value:
+                    mult = float(stop_cfg.get("atrMultiplier", 1.5))
+                    context["sl_price"] = round(entry_price - atr.value * mult, 8)
+            else:
+                pct = float(stop_cfg.get("minStopPercent", 0.5)) / 100
+                context["sl_price"] = round(entry_price * (1 - pct), 8)
+
+        tp_cfg = self._cfg("exitRules", "takeProfit", default={})
+        if isinstance(tp_cfg, dict) and tp_cfg:
+            tp_pct = float(tp_cfg.get("value", 1.5)) / 100
+            context["tp_price"] = round(entry_price * (1 + tp_pct), 8)
+
+        return context
 
     # ── Entry filters ─────────────────────────────────────────────────────
 
@@ -158,9 +193,10 @@ class SMAcrossoverStrategy(BaseStrategy):
 
     def _check_exits(self, symbol: str, price: float, pos: dict, timestamp: Any) -> str | None:
         entry_price = float(pos.get("entry_price", price))
+        managed_scale_out = bool(pos.get("scale_out_enabled"))
 
         stop_cfg = self._cfg("exitRules", "stopLoss", default={})
-        if stop_cfg:
+        if stop_cfg and not managed_scale_out:
             if stop_cfg.get("type") == "atr_based":
                 atr: ATR = self._indicators[symbol]["atr"]
                 if atr.ready and atr.value:
@@ -170,10 +206,10 @@ class SMAcrossoverStrategy(BaseStrategy):
             else:
                 pct = float(stop_cfg.get("minStopPercent", 0.5)) / 100
                 if price <= entry_price * (1 - pct):
-                    return "stop_loss"
+                        return "stop_loss"
 
         tp_cfg = self._cfg("exitRules", "takeProfit", default={})
-        if tp_cfg:
+        if tp_cfg and not managed_scale_out:
             tp_pct = float(tp_cfg.get("value", 1.5)) / 100
             if price >= entry_price * (1 + tp_pct):
                 return "take_profit"

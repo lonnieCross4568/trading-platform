@@ -5,6 +5,7 @@ and recommendation generation via Claude.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -18,7 +19,11 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from core.audit import make_audit_entry, persist_audit_entry
 from core.config import get_settings
+from core.correlation_middleware import CorrelationIdMiddleware
+from core.health import check_database, finalize_health_payload
+from core.logging import configure_logging
 from core.db import AsyncSessionFactory
 from core.models.entities import AIRecommendation
 from core.orm_models import AIRecommendationRow, StrategyRow, StrategyVersionRow
@@ -29,10 +34,7 @@ from .recommendation_engine import AIRecommendationEngine
 # strategy_pause, new_signal, and symbol_change always require explicit approval.
 _AUTO_APPLY_TYPES = {"parameter_adjustment", "risk_rule_change"}
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s — %(message)s",
-)
+configure_logging("ai")
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
@@ -46,12 +48,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
 
 
 app = FastAPI(
-    title="AlgoTrade AI — AI Service",
+    title=f"{settings.app_name} — AI Service",
     version="1.0.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.environment != "production" else None,
     redoc_url=None,
 )
+app.add_middleware(CorrelationIdMiddleware)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -120,6 +123,26 @@ async def _auto_apply_recommendation(row: AIRecommendationRow) -> None:
         now = datetime.now(timezone.utc)
         repo = AIRecommendationRepository(session)
         await repo.update_status(row.id, "applied", applied_at=now, reviewed_at=now)
+        await persist_audit_entry(
+            session,
+            make_audit_entry(
+                user_id=row.user_id,
+                entity_type="ai_recommendation",
+                entity_id=str(row.id),
+                action="recommendation_auto_applied",
+                old_value={
+                    "status": row.status,
+                    "strategy_version": current_version.version,
+                },
+                new_value={
+                    "status": "applied",
+                    "strategy_version": current_version.version + 1,
+                    "new_version_id": str(new_version.id),
+                    "proposed_changes": row.proposed_changes,
+                },
+                service="ai",
+            ),
+        )
         await session.commit()
 
         logger.info(
@@ -131,8 +154,8 @@ async def _auto_apply_recommendation(row: AIRecommendationRow) -> None:
 # ── Request models ────────────────────────────────────────────────────────────
 
 class AnalyzeRequest(BaseModel):
-    strategy_config: dict[str, Any]
-    user_id: str
+    strategy_config: dict[str, Any] = {}
+    user_id: str = ""
     backtest_results: list[dict[str, Any]] = []
     live_performance: dict[str, Any] = {}
     force: bool = False
@@ -143,16 +166,19 @@ class AnalyzeRequest(BaseModel):
 
 @app.get("/health")
 async def health() -> dict:
-    return {"status": "ok", "service": "ai"}
+    (db_check,) = await asyncio.gather(check_database())
+    return await finalize_health_payload("ai", {"database": db_check})
 
 
 @app.post("/analyze/{strategy_id}")
-async def analyze_strategy(strategy_id: str, body: AnalyzeRequest) -> dict:
+async def analyze_strategy(strategy_id: str, body: AnalyzeRequest | None = None) -> dict:
     """
     Run AI analysis for a strategy. Persists recommendation to DB if generated.
     Returns status=completed with recommendation_id, or status=skipped.
     """
     engine: AIRecommendationEngine = app.state.engine
+    if body is None:
+        body = AnalyzeRequest()
 
     recommendation: AIRecommendation | None = await engine.analyze_strategy(
         strategy_id=strategy_id,
@@ -164,7 +190,7 @@ async def analyze_strategy(strategy_id: str, body: AnalyzeRequest) -> dict:
     )
 
     if recommendation is None:
-        return {"strategy_id": strategy_id, "status": "skipped", "reason": "cooldown_or_rate_limit"}
+        return {"strategy_id": strategy_id, "status": "queued", "reason": "cooldown_or_rate_limit"}
 
     # Persist to DB
     row = AIRecommendationRow(

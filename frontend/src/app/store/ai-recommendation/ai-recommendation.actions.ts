@@ -169,6 +169,7 @@ export interface BayesianJobStatus {
   bestParams: Record<string, unknown>;
   bestMetrics: Record<string, number>;
   parameterImportances: Record<string, number>;
+  validationMetrics: Record<string, number>;
   objectiveValue: number;
   aiAnalysis: string;
   error: string | null;

@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VectorAlpha SMS Alerts</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #08111f;
+        --panel: rgba(10, 24, 45, 0.88);
+        --panel-strong: rgba(14, 33, 59, 0.96);
+        --line: rgba(115, 164, 255, 0.24);
+        --text: #edf3ff;
+        --muted: #a8b8d7;
+        --accent: #4fd1ff;
+        --accent-soft: rgba(79, 209, 255, 0.12);
+        --success: #73f0c0;
+        --warning: #ffcf7a;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: "Segoe UI", "Inter", "Helvetica Neue", sans-serif;
+        background:
+          radial-gradient(circle at top left, rgba(36, 116, 172, 0.2), transparent 34%),
+          linear-gradient(180deg, #0a1424 0%, #060c18 100%);
+        color: var(--text);
+      }
+
+      .page {
+        width: min(1100px, calc(100% - 2rem));
+        margin: 0 auto;
+        padding: 2.5rem 0 4rem;
+      }
+
+      .hero,
+      .section,
+      .mock-settings {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 24px;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
+      }
+
+      .hero {
+        padding: 2rem;
+      }
+
+      .eyebrow {
+        margin: 0 0 0.75rem;
+        color: var(--accent);
+        font-size: 0.82rem;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+      }
+
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+
+      h1 {
+        font-size: clamp(2rem, 4vw, 3.4rem);
+        line-height: 1.04;
+        letter-spacing: -0.04em;
+      }
+
+      .lede {
+        margin-top: 1rem;
+        max-width: 56rem;
+        color: var(--muted);
+        font-size: 1.02rem;
+        line-height: 1.75;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(12, minmax(0, 1fr));
+        gap: 1.25rem;
+        margin-top: 1.25rem;
+      }
+
+      .section {
+        padding: 1.5rem;
+      }
+
+      .section h2 {
+        font-size: 1.1rem;
+        margin-bottom: 0.7rem;
+      }
+
+      .section p,
+      .section li,
+      .field-copy,
+      .consent-copy,
+      .sample-message {
+        color: var(--muted);
+        line-height: 1.7;
+      }
+
+      .span-7 {
+        grid-column: span 7;
+      }
+
+      .span-5 {
+        grid-column: span 5;
+      }
+
+      .span-6 {
+        grid-column: span 6;
+      }
+
+      .section ul,
+      .section ol {
+        margin: 0.8rem 0 0;
+        padding-left: 1.2rem;
+      }
+
+      .pill-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        margin-top: 1rem;
+      }
+
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        padding: 0.55rem 0.8rem;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        border: 1px solid rgba(79, 209, 255, 0.22);
+        color: var(--text);
+        font-size: 0.92rem;
+      }
+
+      .mock-settings {
+        padding: 1.4rem;
+        background: var(--panel-strong);
+      }
+
+      .mock-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        margin-bottom: 1rem;
+      }
+
+      .status {
+        padding: 0.45rem 0.8rem;
+        border-radius: 999px;
+        color: var(--success);
+        background: rgba(115, 240, 192, 0.1);
+        border: 1px solid rgba(115, 240, 192, 0.2);
+        font-size: 0.85rem;
+        font-weight: 700;
+      }
+
+      .field {
+        padding: 0.9rem 1rem;
+        border-radius: 16px;
+        border: 1px solid var(--line);
+        background: rgba(8, 18, 34, 0.72);
+      }
+
+      .field + .field {
+        margin-top: 0.85rem;
+      }
+
+      .field-label {
+        margin-bottom: 0.35rem;
+        color: var(--text);
+        font-size: 0.82rem;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+      }
+
+      .field-copy,
+      .consent-copy,
+      .sample-message {
+        font-size: 0.95rem;
+      }
+
+      .consent-box,
+      .sample-message {
+        margin-top: 0.75rem;
+        padding: 1rem;
+        border-radius: 16px;
+        background: rgba(7, 16, 30, 0.92);
+        border: 1px solid var(--line);
+      }
+
+      .sample-message + .sample-message {
+        margin-top: 0.75rem;
+      }
+
+      .small-note {
+        margin-top: 0.85rem;
+        color: var(--warning);
+        font-size: 0.88rem;
+      }
+
+      .footer-note {
+        margin-top: 1.25rem;
+        color: var(--muted);
+        font-size: 0.9rem;
+      }
+
+      code {
+        font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+        color: var(--text);
+      }
+
+      @media (max-width: 860px) {
+        .span-7,
+        .span-5,
+        .span-6 {
+          grid-column: 1 / -1;
+        }
+
+        .page {
+          width: min(100% - 1rem, 1100px);
+          padding-top: 1rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <section class="hero">
+        <p class="eyebrow">Transactional SMS Program</p>
+        <h1>VectorAlpha SMS Alerts</h1>
+        <p class="lede">
+          This page documents the opt-in flow, consent language, and example messages for the
+          VectorAlpha operational SMS program. Alerts are transactional and account-related. They
+          are intended for strategy, broker, and portfolio notifications rather than marketing.
+        </p>
+        <div class="pill-row">
+          <span class="pill">App notifications</span>
+          <span class="pill">Message frequency varies</span>
+          <span class="pill">Reply STOP to opt out</span>
+          <span class="pill">Reply HELP for help</span>
+        </div>
+      </section>
+
+      <section class="grid">
+        <div class="section span-7">
+          <h2>Program Description</h2>
+          <p>
+            VectorAlpha sends SMS alerts to authenticated users who explicitly enable SMS
+            delivery inside their account settings. Messages include rebalance notifications,
+            guardrail alerts, broker/runtime issues, and operator test alerts for the user’s
+            trading workspace.
+          </p>
+
+          <h2 style="margin-top: 1.35rem;">How Users Opt In</h2>
+          <ol>
+            <li>Sign in to VectorAlpha.</li>
+            <li>Open <strong>Settings</strong>.</li>
+            <li>Enable <strong>SMS alerts</strong>.</li>
+            <li>Enter a mobile phone number.</li>
+            <li>Save the settings to confirm alert delivery preference.</li>
+          </ol>
+
+          <p class="small-note">
+            Users are not subscribed by default. SMS alerts are only enabled after an explicit
+            in-app action by the account holder.
+          </p>
+        </div>
+
+        <div class="mock-settings span-5">
+          <div class="mock-header">
+            <div>
+              <p class="eyebrow" style="margin-bottom: 0.35rem;">Settings Mockup</p>
+              <h2>Notification Preferences</h2>
+            </div>
+            <span class="status">SMS Enabled</span>
+          </div>
+
+          <div class="field">
+            <div class="field-label">Delivery Channel</div>
+            <div class="field-copy">SMS alerts for broker, strategy, and guardrail events</div>
+          </div>
+
+          <div class="field">
+            <div class="field-label">Mobile Number</div>
+            <div class="field-copy">+1 (210) 685-9691</div>
+          </div>
+
+          <div class="field">
+            <div class="field-label">Consent Checkbox Copy</div>
+            <div class="consent-copy">
+              I agree to receive transactional SMS alerts from VectorAlpha related to broker
+              status, strategy rebalances, risk guardrails, and account operations. Message
+              frequency varies. Msg &amp; data rates may apply. Reply STOP to opt out, HELP for
+              help. Consent is not a condition of purchase.
+            </div>
+          </div>
+        </div>
+
+        <div class="section span-6">
+          <h2>Consent Language</h2>
+          <div class="consent-box">
+            <div class="consent-copy">
+              By enabling SMS alerts, you agree to receive transactional text messages from
+              VectorAlpha related to strategy rebalances, broker/runtime issues, risk guardrails,
+              and account operations. Message frequency varies. Msg &amp; data rates may apply.
+              Reply STOP to opt out, HELP for help. Consent is not a condition of purchase.
+            </div>
+          </div>
+        </div>
+
+        <div class="section span-6">
+          <h2>Opt-Out and Help</h2>
+          <ul>
+            <li><code>STOP</code> unsubscribes the user from future SMS alerts.</li>
+            <li><code>HELP</code> returns program support instructions.</li>
+            <li>Users can also disable SMS alerts from the account settings page.</li>
+          </ul>
+        </div>
+
+        <div class="section span-7">
+          <h2>Example Messages</h2>
+          <div class="sample-message">
+            VectorAlpha Alerts: You are subscribed to operational SMS alerts. Message
+            frequency varies. Msg &amp; data rates may apply. Reply STOP to opt out, HELP for help.
+          </div>
+          <div class="sample-message">
+            VectorAlpha Alerts: Rebalance plan staged for Momentum - Core ETFs. Review and
+            approve the plan in the dashboard.
+          </div>
+          <div class="sample-message">
+            VectorAlpha Alerts: Guardrails blocked rebalance approval due to broker or risk
+            state. Check the platform now.
+          </div>
+        </div>
+
+        <div class="section span-5">
+          <h2>Reviewer Notes</h2>
+          <p>
+            This SMS program is transactional. It is limited to operational alerts requested by
+            authenticated users within the VectorAlpha product.
+          </p>
+          <p class="footer-note">
+            Use this page as the public opt-in proof URL for verification until the production app
+            settings page is publicly accessible.
+          </p>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

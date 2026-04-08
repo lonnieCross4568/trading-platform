@@ -4,6 +4,7 @@ import { Actions, createEffect, ofType } from '@ngrx/effects';
 import { catchError, map, of, switchMap, tap } from 'rxjs';
 import { AuthService } from '../../core/services/auth.service';
 import { TokenService } from '../../core/auth/token.service';
+import { WorkspaceSettingsService } from '../../core/services/workspace-settings.service';
 import * as AuthActions from './auth.actions';
 
 @Injectable()
@@ -11,6 +12,7 @@ export class AuthEffects {
   private readonly actions$ = inject(Actions);
   private readonly authService = inject(AuthService);
   private readonly tokenService = inject(TokenService);
+  private readonly workspaceSettingsService = inject(WorkspaceSettingsService);
   private readonly router = inject(Router);
 
   login$ = createEffect(() =>
@@ -22,7 +24,10 @@ export class AuthEffects {
           switchMap(({ access_token }) =>
             this.authService.me().pipe(
               map((user) => AuthActions.loginSuccess({ user, token: access_token })),
-              catchError(() => of(AuthActions.loginFailure({ error: 'Failed to load profile' })))
+              catchError(() => {
+                this.tokenService.removeToken();
+                return of(AuthActions.loginFailure({ error: 'Failed to load profile' }));
+              })
             )
           ),
           catchError((err) =>
@@ -39,7 +44,10 @@ export class AuthEffects {
     () =>
       this.actions$.pipe(
         ofType(AuthActions.loginSuccess),
-        tap(() => this.router.navigate(['/dashboard']))
+        tap(() => {
+          const defaultLanding = this.workspaceSettingsService.getCachedPreferences()?.defaultLanding ?? 'dashboard';
+          this.router.navigate([`/${defaultLanding}`]);
+        })
       ),
     { dispatch: false }
   );
@@ -79,7 +87,8 @@ export class AuthEffects {
         ofType(AuthActions.loadCurrentUserSuccess),
         tap(() => {
           if (this.router.url === '/login' || this.router.url === '/signup') {
-            this.router.navigate(['/dashboard']);
+            const defaultLanding = this.workspaceSettingsService.getCachedPreferences()?.defaultLanding ?? 'dashboard';
+            this.router.navigate([`/${defaultLanding}`]);
           }
         })
       ),
@@ -92,10 +101,30 @@ export class AuthEffects {
       switchMap(() =>
         this.authService.me().pipe(
           map((user) => AuthActions.loadCurrentUserSuccess({ user })),
-          catchError(() => of(AuthActions.loadCurrentUserFailure({ error: 'Session expired' })))
+          catchError((err) => {
+            const status = Number(err?.status ?? err?.error?.status ?? 0);
+            if (status === 401 || status === 403) {
+              return of(AuthActions.sessionInvalid({ error: 'Session expired' }));
+            }
+            return of(AuthActions.loadCurrentUserFailure({ error: 'Unable to restore session' }));
+          })
         )
       )
     )
+  );
+
+  sessionInvalid$ = createEffect(
+    () =>
+      this.actions$.pipe(
+        ofType(AuthActions.sessionInvalid),
+        tap(() => {
+          this.tokenService.removeToken();
+          if (this.router.url !== '/login' && this.router.url !== '/signup') {
+            this.router.navigate(['/login']);
+          }
+        })
+      ),
+    { dispatch: false }
   );
 
   logout$ = createEffect(

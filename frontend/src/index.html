@@ -2,9 +2,31 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>AlgoTrade AI</title>
+  <title>VectorAlpha</title>
   <base href="/">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script>
+    (() => {
+      const storageKey = 'vectoralpha.theme-preference';
+      const fallbackTheme = 'dark';
+
+      try {
+        const preference = localStorage.getItem(storageKey) || 'auto';
+        const resolvedTheme =
+          preference === 'auto'
+            ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+            : preference;
+
+        document.documentElement.dataset.theme = resolvedTheme;
+        document.documentElement.dataset.themePreference = preference;
+        document.documentElement.style.colorScheme = resolvedTheme;
+      } catch {
+        document.documentElement.dataset.theme = fallbackTheme;
+        document.documentElement.dataset.themePreference = 'auto';
+        document.documentElement.style.colorScheme = fallbackTheme;
+      }
+    })();
+  </script>
   <link rel="icon" type="image/x-icon" href="favicon.ico">
 </head>
 <body>

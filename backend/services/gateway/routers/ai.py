@@ -14,14 +14,17 @@ from typing import Annotated, Any
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.audit import make_audit_entry, persist_audit_entry
 from core.config import get_settings
+from core.correlation import correlation_headers
 from core.db import AsyncSessionFactory, get_db
 from core.orm_models import (
     AIRecommendationRow,
     BacktestJobRow,
+    OptimizationRunRow,
     StrategyRow,
     StrategyVersionRow,
 )
@@ -49,6 +52,7 @@ class OptimizationLoopState:
     history: list[dict[str, Any]] = field(default_factory=list)
     started_at: str = ""
     completed_at: str | None = None
+    history_run_id: str | None = None
     task: asyncio.Task | None = field(default=None, repr=False)
 
 
@@ -56,6 +60,41 @@ class OptimizationLoopState:
 
 class RejectRequest(BaseModel):
     reason: str = ""
+
+
+_ML_INTRADAY_OPTIMIZATION_GRANULARITIES = {
+    "5m",
+    "5min",
+    "15m",
+    "15min",
+    "30m",
+    "30min",
+    "1h",
+    "1hour",
+    "4h",
+    "4hour",
+}
+
+
+def _normalize_optimization_granularity(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def _validate_optimization_backtest_config(
+    strategy_type: str,
+    backtest_config: dict[str, Any],
+) -> None:
+    granularity = _normalize_optimization_granularity(backtest_config.get("data_granularity"))
+
+    if strategy_type == "ml_signal_intraday" and granularity not in _ML_INTRADAY_OPTIMIZATION_GRANULARITIES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "ML Signal Intraday optimization requires intraday bars "
+                "(5Min, 15Min, 30Min, 1Hour, or 4Hour). "
+                f"Received {backtest_config.get('data_granularity') or 'unknown'}."
+            ),
+        )
 
 
 def _rec_to_dict(row: AIRecommendationRow) -> dict:
@@ -86,9 +125,157 @@ async def _fire_and_forget_ai(url: str) -> None:
     """POST to the AI service without blocking the response."""
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            await client.post(url)
+            await client.post(url, headers=correlation_headers())
     except Exception:
         pass  # Non-critical internal signal
+
+
+async def _wait_for_backtest_job_terminal(
+    job_id: uuid.UUID,
+    user_id: str,
+) -> BacktestJobRow | None:
+    deadline = (
+        asyncio.get_running_loop().time()
+        + settings.backtest_task_queue_timeout_seconds
+    )
+
+    while True:
+        async with AsyncSessionFactory() as session:
+            job = await BacktestRepository(session).get_for_user(
+                job_id,
+                uuid.UUID(user_id),
+            )
+        if job is not None and job.status in {"completed", "failed", "cancelled"}:
+            return job
+
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError(
+                f"Timed out waiting for queued backtest {job_id} to reach a terminal state."
+            )
+        await asyncio.sleep(settings.backtest_task_poll_interval_seconds)
+
+
+def _iso_or_none(value: datetime | None) -> str | None:
+    return value.isoformat() if value else None
+
+
+def _parse_iso_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _coerce_symbols(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value if item is not None]
+
+
+def _coerce_float(value: Any) -> float | None:
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _optimization_run_to_dict(row: OptimizationRunRow) -> dict:
+    return {
+        "id": str(row.id),
+        "strategy_id": str(row.strategy_id),
+        "strategy_version_id": str(row.strategy_version_id) if row.strategy_version_id else None,
+        "strategy_version": row.strategy_version,
+        "resulting_strategy_version_id": (
+            str(row.resulting_strategy_version_id) if row.resulting_strategy_version_id else None
+        ),
+        "resulting_strategy_version": row.resulting_strategy_version,
+        "method": row.method,
+        "status": row.status,
+        "objective": row.objective,
+        "start_date": row.start_date,
+        "end_date": row.end_date,
+        "symbols": row.symbols,
+        "data_granularity": row.data_granularity,
+        "initial_capital": row.initial_capital,
+        "n_trials": row.n_trials,
+        "max_iterations": row.max_iterations,
+        "walk_forward_folds": row.walk_forward_folds,
+        "apply_best": row.apply_best,
+        "best_metrics": row.best_metrics,
+        "validation_metrics": row.validation_metrics,
+        "error_message": row.error_message,
+        "created_at": row.created_at.isoformat(),
+        "started_at": _iso_or_none(row.started_at),
+        "completed_at": _iso_or_none(row.completed_at),
+    }
+
+
+async def _create_optimization_run_record(
+    *,
+    user_id: str,
+    strategy_id: uuid.UUID,
+    strategy_version_id: uuid.UUID | None,
+    strategy_version: int | None,
+    method: str,
+    status: str,
+    backtest_config: dict[str, Any],
+    objective: str | None = None,
+    n_trials: int | None = None,
+    max_iterations: int | None = None,
+    walk_forward_folds: int | None = None,
+    apply_best: bool | None = None,
+    started_at: datetime | None = None,
+) -> str:
+    row = OptimizationRunRow(
+        user_id=uuid.UUID(user_id),
+        strategy_id=strategy_id,
+        strategy_version_id=strategy_version_id,
+        strategy_version=strategy_version,
+        method=method,
+        status=status,
+        objective=objective,
+        start_date=str(backtest_config.get("start_date") or "") or None,
+        end_date=str(backtest_config.get("end_date") or "") or None,
+        symbols=_coerce_symbols(backtest_config.get("symbols")),
+        data_granularity=str(backtest_config.get("data_granularity") or "") or None,
+        initial_capital=_coerce_float(backtest_config.get("initial_capital")),
+        n_trials=n_trials,
+        max_iterations=max_iterations,
+        walk_forward_folds=walk_forward_folds,
+        apply_best=apply_best,
+        started_at=started_at,
+    )
+    async with AsyncSessionFactory() as session:
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+    return str(row.id)
+
+
+async def _update_optimization_run_record(run_id: str | None, **fields: Any) -> None:
+    if not run_id:
+        return
+    async with AsyncSessionFactory() as session:
+        row = await session.get(OptimizationRunRow, uuid.UUID(run_id))
+        if row is None:
+            return
+        for key, value in fields.items():
+            if not hasattr(row, key):
+                continue
+            setattr(row, key, value)
+        await session.commit()
+
+
+def _best_loop_metrics(loop: OptimizationLoopState) -> dict[str, Any]:
+    if not loop.history:
+        return {}
+    best_row = max(
+        loop.history,
+        key=lambda row: float(((row.get("metrics") or {}).get("sharpe_ratio")) or float("-inf")),
+    )
+    return dict(best_row.get("metrics") or {})
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -124,6 +311,7 @@ async def trigger_analysis(
             "strategy_version": r.strategy_version,
             "config": None,
             "metrics": r.metrics,
+            "trade_records": (r.trade_records or [])[-25:],
             "per_symbol_metrics": r.per_symbol_metrics,
             "monthly_returns": r.monthly_returns,
             "risk_warnings": r.risk_warnings,
@@ -165,6 +353,7 @@ async def trigger_analysis(
             resp = await client.post(
                 f"{settings.ai_service_url}/analyze/{strategy_id}",
                 json=payload,
+                headers=correlation_headers(),
             )
             resp.raise_for_status()
             ai_result = resp.json()
@@ -174,7 +363,7 @@ async def trigger_analysis(
 
     return {
         "strategy_id": str(strategy_id),
-        "status": ai_result.get("status", "queued"),
+        "status": "analysis_queued",
         "recommendation_id": ai_result.get("recommendation_id"),
     }
 
@@ -239,6 +428,8 @@ async def approve_recommendation(
         raise HTTPException(status_code=409, detail=f"Cannot approve a '{row.status}' recommendation")
 
     # Apply proposed parameter changes to a new strategy version
+    current_version = None
+    new_version = None
     if row.proposed_changes:
         ver_result = await db.execute(
             sel(StrategyVersionRow)
@@ -289,6 +480,26 @@ async def approve_recommendation(
 
     now = datetime.now(timezone.utc)
     await repo.update_status(rec_id, "applied", applied_at=now, reviewed_at=now)
+    await persist_audit_entry(
+        db,
+        make_audit_entry(
+            user_id=uuid.UUID(user_id),
+            entity_type="ai_recommendation",
+            entity_id=str(rec_id),
+            action="recommendation_applied",
+            old_value={
+                "status": row.status,
+                "strategy_version": row.strategy_version,
+            },
+            new_value={
+                "status": "applied",
+                "strategy_version": row.strategy_version,
+                "new_version_id": str(new_version.id) if row.proposed_changes and current_version else None,
+                "proposed_changes": row.proposed_changes,
+            },
+            service="gateway",
+        ),
+    )
     await db.commit()
 
     # Notify AI service to reset rejection counter (fire-and-forget)
@@ -321,6 +532,21 @@ async def reject_recommendation(
         rec_id, "rejected",
         rejection_reason=body.reason or None,
         reviewed_at=now,
+    )
+    await persist_audit_entry(
+        db,
+        make_audit_entry(
+            user_id=uuid.UUID(user_id),
+            entity_type="ai_recommendation",
+            entity_id=str(rec_id),
+            action="recommendation_rejected",
+            old_value={"status": row.status},
+            new_value={
+                "status": "rejected",
+                "rejection_reason": body.reason or None,
+            },
+            service="gateway",
+        ),
     )
     await db.commit()
 
@@ -384,8 +610,20 @@ async def start_optimization_loop(
             StrategyRow.user_id == uuid.UUID(user_id),
         )
     )
-    if result.scalar_one_or_none() is None:
+    strategy_row = result.scalar_one_or_none()
+    if strategy_row is None:
         raise HTTPException(status_code=404, detail="Strategy not found")
+    _validate_optimization_backtest_config(strategy_row.type, body.backtest_config)
+
+    version_result = await db.execute(
+        select(StrategyVersionRow)
+        .where(StrategyVersionRow.strategy_id == strategy_id)
+        .order_by(StrategyVersionRow.version.desc())
+        .limit(1)
+    )
+    current_version = version_result.scalar_one_or_none()
+    if current_version is None:
+        raise HTTPException(status_code=404, detail="Strategy version not found")
 
     existing = _active_loops.get(str(strategy_id))
     if existing and existing.status == "running":
@@ -394,13 +632,27 @@ async def start_optimization_loop(
             detail="An optimization loop is already running for this strategy",
         )
 
+    started_at = datetime.now(timezone.utc)
+    history_run_id = await _create_optimization_run_record(
+        user_id=user_id,
+        strategy_id=strategy_id,
+        strategy_version_id=current_version.id,
+        strategy_version=current_version.version,
+        method="self_tune",
+        status="running",
+        backtest_config=body.backtest_config,
+        max_iterations=body.max_iterations,
+        started_at=started_at,
+    )
+
     loop = OptimizationLoopState(
         loop_id=str(uuid.uuid4()),
         strategy_id=str(strategy_id),
         user_id=user_id,
         status="running",
         max_iterations=body.max_iterations,
-        started_at=datetime.now(timezone.utc).isoformat(),
+        started_at=started_at.isoformat(),
+        history_run_id=history_run_id,
     )
     _active_loops[str(strategy_id)] = loop
     loop.task = asyncio.create_task(_run_optimization_loop(loop, body))
@@ -503,6 +755,26 @@ async def _apply_recommendation_changes(rec_row: AIRecommendationRow) -> list[di
         now = datetime.now(timezone.utc)
         repo = AIRecommendationRepository(session)
         await repo.update_status(rec_row.id, "applied", applied_at=now, reviewed_at=now)
+        await persist_audit_entry(
+            session,
+            make_audit_entry(
+                user_id=rec_row.user_id,
+                entity_type="ai_recommendation",
+                entity_id=str(rec_row.id),
+                action="recommendation_applied",
+                old_value={
+                    "status": rec_row.status,
+                    "strategy_version": current.version,
+                },
+                new_value={
+                    "status": "applied",
+                    "strategy_version": current.version + 1,
+                    "new_version_id": str(new_version.id),
+                    "proposed_changes": rec_row.proposed_changes,
+                },
+                service="gateway",
+            ),
+        )
         await session.commit()
 
         logger.info(
@@ -576,7 +848,35 @@ async def _run_optimization_loop(loop: OptimizationLoopState, body: OptimizeRequ
                 session.add(job_row)
                 await session.commit()
 
-            await _run_backtest_bg(str(job_id), loop.user_id)
+            task_enqueued = False
+            if settings.backtest_task_queue_enabled:
+                try:
+                    from services.backtest.task_queue import enqueue_backtest_job
+
+                    enqueue_backtest_job(str(job_id), loop.user_id)
+                    task_enqueued = True
+                except Exception:
+                    logger.exception(
+                        "Failed to enqueue optimization-loop backtest %s. "
+                        "Falling back to in-process execution.",
+                        job_id,
+                    )
+
+            if task_enqueued:
+                try:
+                    await _wait_for_backtest_job_terminal(job_id, loop.user_id)
+                except TimeoutError:
+                    loop.status = "failed"
+                    loop.stop_reason = "backtest_timeout"
+                    loop.completed_at = datetime.now(timezone.utc).isoformat()
+                    logger.error(
+                        "Self-tuning loop %s timed out waiting for backtest %s",
+                        loop.loop_id,
+                        job_id,
+                    )
+                    break
+            else:
+                await _run_backtest_bg(str(job_id), loop.user_id)
 
             # ── Step 3: read metrics ──────────────────────────────────────────
             async with AsyncSessionFactory() as session:
@@ -643,6 +943,7 @@ async def _run_optimization_loop(loop: OptimizationLoopState, body: OptimizeRequ
                         "strategy_version": r.strategy_version,
                         "config": None,
                         "metrics": r.metrics,
+                        "trade_records": (r.trade_records or [])[-25:],
                         "per_symbol_metrics": r.per_symbol_metrics,
                         "monthly_returns": r.monthly_returns,
                         "risk_warnings": r.risk_warnings,
@@ -661,6 +962,7 @@ async def _run_optimization_loop(loop: OptimizationLoopState, body: OptimizeRequ
                         "force": True,
                         "no_auto_apply": True,  # loop applies changes itself
                     },
+                    headers=correlation_headers(),
                 )
                 resp.raise_for_status()
                 ai_result = resp.json()
@@ -712,6 +1014,16 @@ async def _run_optimization_loop(loop: OptimizationLoopState, body: OptimizeRequ
         if loop.status == "running":
             loop.status = "failed"
             loop.completed_at = datetime.now(timezone.utc).isoformat()
+    finally:
+        await _update_optimization_run_record(
+            loop.history_run_id,
+            status=loop.status,
+            best_metrics=_best_loop_metrics(loop),
+            error_message=(
+                None if loop.status not in {"failed", "cancelled"} else (loop.stop_reason or loop.status)
+            ),
+            completed_at=_parse_iso_datetime(loop.completed_at),
+        )
 
 
 # ── Bayesian (Optuna) optimization ────────────────────────────────────────────
@@ -732,11 +1044,13 @@ class OptunaJobState:
     best_params: dict[str, Any] = field(default_factory=dict)
     best_metrics: dict[str, Any] = field(default_factory=dict)
     parameter_importances: dict[str, float] = field(default_factory=dict)
+    validation_metrics: dict[str, float] = field(default_factory=dict)
     objective_value: float = 0.0
     ai_analysis: str = ""        # Claude's interpretation of the results
     error: str | None = None
     started_at: str = ""
     completed_at: str | None = None
+    history_run_id: str | None = None
     task: asyncio.Task | None = field(default=None, repr=False)
 
 
@@ -751,6 +1065,7 @@ def _optuna_job_to_dict(job: OptunaJobState) -> dict:
         "best_params": job.best_params,
         "best_metrics": job.best_metrics,
         "parameter_importances": job.parameter_importances,
+        "validation_metrics": job.validation_metrics,
         "objective_value": job.objective_value,
         "ai_analysis": job.ai_analysis,
         "error": job.error,
@@ -785,8 +1100,20 @@ async def start_bayesian_optimization(
             StrategyRow.user_id == uuid.UUID(user_id),
         )
     )
-    if result.scalar_one_or_none() is None:
+    strategy_row = result.scalar_one_or_none()
+    if strategy_row is None:
         raise HTTPException(status_code=404, detail="Strategy not found")
+    _validate_optimization_backtest_config(strategy_row.type, body.backtest_config)
+
+    version_result = await db.execute(
+        select(StrategyVersionRow)
+        .where(StrategyVersionRow.strategy_id == strategy_id)
+        .order_by(StrategyVersionRow.version.desc())
+        .limit(1)
+    )
+    current_version = version_result.scalar_one_or_none()
+    if current_version is None:
+        raise HTTPException(status_code=404, detail="Strategy version not found")
 
     existing = _active_optuna_jobs.get(str(strategy_id))
     if existing and existing.status == "running":
@@ -795,18 +1122,73 @@ async def start_bayesian_optimization(
             detail="A Bayesian optimization job is already running for this strategy",
         )
 
+    started_at = datetime.now(timezone.utc)
+    history_run_id = await _create_optimization_run_record(
+        user_id=user_id,
+        strategy_id=strategy_id,
+        strategy_version_id=current_version.id,
+        strategy_version=current_version.version,
+        method="bayesian",
+        status="running",
+        backtest_config=body.backtest_config,
+        objective=body.objective,
+        n_trials=body.n_trials,
+        walk_forward_folds=body.walk_forward_folds,
+        apply_best=body.apply_best,
+        started_at=started_at,
+    )
+
     job = OptunaJobState(
         job_id=str(uuid.uuid4()),
         strategy_id=str(strategy_id),
         user_id=user_id,
         status="running",
         n_trials=body.n_trials,
-        started_at=datetime.now(timezone.utc).isoformat(),
+        started_at=started_at.isoformat(),
+        history_run_id=history_run_id,
     )
     _active_optuna_jobs[str(strategy_id)] = job
     job.task = asyncio.create_task(_run_bayesian_optimization(job, body))
 
     return _optuna_job_to_dict(job)
+
+
+@router.get("/optimization-history/{strategy_id}")
+async def get_optimization_history(
+    strategy_id: uuid.UUID,
+    user_id: Annotated[str, Depends(get_current_user)],
+    db: AsyncSession = Depends(get_db),
+    strategy_version_id: uuid.UUID | None = Query(default=None),
+    limit: int = Query(default=12, ge=1, le=50),
+) -> list[dict]:
+    result = await db.execute(
+        select(StrategyRow).where(
+            StrategyRow.id == strategy_id,
+            StrategyRow.user_id == uuid.UUID(user_id),
+        )
+    )
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Strategy not found")
+
+    stmt = (
+        select(OptimizationRunRow)
+        .where(
+            OptimizationRunRow.strategy_id == strategy_id,
+            OptimizationRunRow.user_id == uuid.UUID(user_id),
+        )
+        .order_by(OptimizationRunRow.created_at.desc())
+        .limit(limit)
+    )
+    if strategy_version_id is not None:
+        stmt = stmt.where(
+            or_(
+                OptimizationRunRow.strategy_version_id == strategy_version_id,
+                OptimizationRunRow.resulting_strategy_version_id == strategy_version_id,
+            )
+        )
+
+    rows = (await db.execute(stmt)).scalars().all()
+    return [_optimization_run_to_dict(row) for row in rows]
 
 
 @router.get("/bayesian-optimize/{strategy_id}/status")
@@ -896,6 +1278,12 @@ async def apply_bayesian_best_params(
         if strat:
             strat.current_version_id = new_version.id
         await session.commit()
+
+    await _update_optimization_run_record(
+        job.history_run_id,
+        resulting_strategy_version_id=new_version.id,
+        resulting_strategy_version=new_version.version,
+    )
 
     logger.info(
         "Manual apply: Bayesian best params → strategy %s version %d",
@@ -1025,6 +1413,8 @@ Rules:
 
 
 async def _run_bayesian_optimization(job: OptunaJobState, body: BayesianOptimizeRequest) -> None:
+    resulting_version_id: uuid.UUID | None = None
+    resulting_version: int | None = None
     try:
         # Load current strategy config
         async with AsyncSessionFactory() as session:
@@ -1071,6 +1461,7 @@ async def _run_bayesian_optimization(job: OptunaJobState, body: BayesianOptimize
         job.best_params = result.best_params
         job.best_metrics = result.best_metrics
         job.parameter_importances = result.parameter_importances
+        job.validation_metrics = result.validation_metrics
         job.objective_value = result.objective_value
 
         # Ask Claude to interpret the optimization results
@@ -1121,6 +1512,8 @@ async def _run_bayesian_optimization(job: OptunaJobState, body: BayesianOptimize
                     if strat:
                         strat.current_version_id = new_version.id
                     await session.commit()
+                    resulting_version_id = new_version.id
+                    resulting_version = new_version.version
 
                     logger.info(
                         "Bayesian optimization: applied best params to strategy %s → version %d",
@@ -1138,6 +1531,17 @@ async def _run_bayesian_optimization(job: OptunaJobState, body: BayesianOptimize
         job.status = "failed"
         job.error = str(exc)
         job.completed_at = datetime.now(timezone.utc).isoformat()
+    finally:
+        await _update_optimization_run_record(
+            job.history_run_id,
+            status=job.status,
+            best_metrics=job.best_metrics,
+            validation_metrics=job.validation_metrics,
+            error_message=job.error,
+            completed_at=_parse_iso_datetime(job.completed_at),
+            resulting_strategy_version_id=resulting_version_id,
+            resulting_strategy_version=resulting_version,
+        )
 
 
 async def _analyze_optimization_results(

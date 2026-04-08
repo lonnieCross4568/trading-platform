@@ -1,6 +1,9 @@
 """Unit tests for AlpacaRESTClient — crypto vs equity routing."""
 from __future__ import annotations
 
+from aiohttp import ClientResponseError, RequestInfo
+from multidict import CIMultiDictProxy, CIMultiDict
+from yarl import URL
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -149,3 +152,86 @@ class TestGetBarsRouting:
         actual_params = session.get.call_args.kwargs.get("params") or session.get.call_args.args[1] if len(session.get.call_args.args) > 1 else session.get.call_args[1].get("params", {})
         assert "feed" not in str(session.get.call_args)
         assert "ETH/USD" in str(session.get.call_args)
+
+
+class TestCircuitBreakerAndHealth:
+    def _make_client(self, paper: bool = False) -> AlpacaRESTClient:
+        with patch("services.market_data.providers.alpaca.settings") as s:
+            s.alpaca_api_key.get_secret_value.return_value = "live_key"
+            s.alpaca_api_secret.get_secret_value.return_value = "live_secret"
+            s.alpaca_paper_api_key.get_secret_value.return_value = "paper_key"
+            s.alpaca_paper_api_secret.get_secret_value.return_value = "paper_secret"
+            s.alpaca_base_url = "https://api.alpaca.markets"
+            s.alpaca_paper_base_url = "https://paper-api.alpaca.markets"
+            s.alpaca_data_url = "https://data.alpaca.markets"
+            return AlpacaRESTClient(paper=paper)
+
+    def _failing_session(self):
+        req_info = RequestInfo(url=URL("https://data.alpaca.markets"), method="GET", headers=CIMultiDictProxy(CIMultiDict()), real_url=URL("https://data.alpaca.markets"))
+        response_error = ClientResponseError(req_info, (), status=503, message="down")
+
+        resp = MagicMock()
+        resp.raise_for_status.side_effect = response_error
+
+        session = MagicMock()
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=resp)
+        cm.__aexit__ = AsyncMock(return_value=False)
+        session.get.return_value = cm
+        session.__aenter__ = AsyncMock(return_value=session)
+        session.__aexit__ = AsyncMock(return_value=False)
+        return session
+
+    @pytest.mark.asyncio
+    async def test_three_failures_open_circuit_breaker(self):
+        client = self._make_client()
+        session = self._failing_session()
+
+        with patch("aiohttp.ClientSession", return_value=session), \
+             patch("services.market_data.providers.alpaca.dispatch_alert", new=AsyncMock(return_value={"status": "sent"})) as mock_alert:
+            for _ in range(3):
+                with pytest.raises(ClientResponseError):
+                    await client.get_news(limit=1)
+
+        assert client.circuit_breaker_state == "open"
+        mock_alert.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_open_circuit_breaker_halts_subsequent_calls(self):
+        client = self._make_client()
+        client._circuit_breaker.record_failure()
+        client._circuit_breaker.record_failure()
+        client._circuit_breaker.record_failure()
+
+        with pytest.raises(RuntimeError, match="circuit breaker is open"):
+            await client.get_news(limit=1)
+
+    def test_paper_client_uses_paper_credentials_when_available(self):
+        client = self._make_client(paper=True)
+        assert client._headers["APCA-API-KEY-ID"] == "paper_key"
+        assert client._headers["APCA-API-SECRET-KEY"] == "paper_secret"
+
+    @pytest.mark.asyncio
+    async def test_success_after_half_open_dispatches_recovery_alert(self):
+        client = self._make_client()
+        client._circuit_breaker.failure_threshold = 1
+        client._circuit_breaker.recovery_timeout = 0
+        client._circuit_breaker.record_failure()
+
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.json = AsyncMock(return_value=[])
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=resp)
+        cm.__aexit__ = AsyncMock(return_value=False)
+        session = MagicMock()
+        session.get.return_value = cm
+        session.__aenter__ = AsyncMock(return_value=session)
+        session.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("aiohttp.ClientSession", return_value=session), \
+             patch("services.market_data.providers.alpaca.dispatch_alert", new=AsyncMock(return_value={"status": "sent"})) as mock_alert:
+            await client.get_news(limit=1)
+
+        assert client.circuit_breaker_state == "closed"
+        mock_alert.assert_awaited()

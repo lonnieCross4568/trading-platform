@@ -54,6 +54,7 @@ services:
       - DEBUG=true
       - POSTGRES_DSN=postgresql+asyncpg://algotrade:${POSTGRES_PASSWORD:-trader}@postgres:5432/algotrade
       - REDIS_URL=redis://redis:6379
+      - BACKTEST_TASK_QUEUE_ENABLED=true
       - LIVE_TRADING_ENABLED=false
     volumes:
       - ./backend:/app
@@ -62,6 +63,7 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    restart: unless-stopped
 
   # ── Market Data Service ────────────────────────────────────────────────────
 
@@ -70,7 +72,9 @@ services:
       context: ./backend
       dockerfile: Dockerfile
       target: development
-    command: python -m services.market_data.main
+    command: uvicorn services.market_data.main:app --host 0.0.0.0 --port 8002 --reload
+    ports:
+      - "8002:8002"
     env_file: ./backend/.env
     environment:
       - ENVIRONMENT=development
@@ -96,11 +100,36 @@ services:
       - ENVIRONMENT=development
       - POSTGRES_DSN=postgresql+asyncpg://algotrade:${POSTGRES_PASSWORD:-trader}@postgres:5432/algotrade
       - REDIS_URL=redis://redis:6379
+      - BACKTEST_TASK_QUEUE_ENABLED=true
     volumes:
       - ./backend:/app
     depends_on:
       - postgres
       - redis
+
+  # ── Backtest Worker ───────────────────────────────────────────────────────
+
+  backtest-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: development
+    command: celery -A services.backtest.task_queue:celery_app worker --loglevel=info --queues=backtests --concurrency=2
+    env_file: ./backend/.env
+    environment:
+      - ENVIRONMENT=development
+      - DEBUG=true
+      - POSTGRES_DSN=postgresql+asyncpg://algotrade:${POSTGRES_PASSWORD:-trader}@postgres:5432/algotrade
+      - REDIS_URL=redis://redis:6379
+      - BACKTEST_TASK_QUEUE_ENABLED=true
+    volumes:
+      - ./backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
 
   # ── Angular Frontend ───────────────────────────────────────────────────────
 
@@ -116,7 +145,7 @@ services:
     volumes:
       - ./frontend:/app
       - /app/node_modules    # anonymous volume to avoid overwriting node_modules
-    command: npx ng serve --host 0.0.0.0 --port 4200 --proxy-config proxy.conf.json
+    command: npx ng serve --host 0.0.0.0 --port 4200 --proxy-config proxy.docker.conf.json
 
 volumes:
   postgres_data:

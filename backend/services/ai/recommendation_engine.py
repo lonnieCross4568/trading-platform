@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 MAX_PARAMS_PER_RECOMMENDATION = 3
-MAX_PARAM_CHANGE_PCT = 200.0   # Hard limit: no single param changes by more than 200%
+MAX_PARAM_CHANGE_PCT = 50.0    # Hard limit: no single param changes by more than 50%
 
 
 class AIRecommendationEngine:
@@ -207,8 +207,8 @@ class AIRecommendationEngine:
                     logger.warning("Proposed %s=%s above max %s — rejected", param_name, proposed, max_val)
                     within_bounds = False
 
-                # Hard change magnitude limit
-                if current != 0:
+                # Hard change magnitude limit — only for known (defined) parameters
+                if current != 0 and param_def:
                     change_pct = abs((proposed - current) / current) * 100
                     if change_pct > MAX_PARAM_CHANGE_PCT:
                         logger.warning(

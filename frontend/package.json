@@ -1,6 +1,10 @@
 {
   "name": "algotrade-ai-frontend",
   "version": "1.0.0",
+  "engines": {
+    "node": ">=20.19.0 <23",
+    "npm": ">=10 <11"
+  },
   "scripts": {
     "ng": "ng",
     "start": "ng serve",

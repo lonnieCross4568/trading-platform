@@ -105,6 +105,21 @@ class TestRelayMessageEnvelope:
         await relay._listen()
         ws.send_json.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_run_forever_retries_after_connect_failure(self):
+        relay = self._make_relay()
+        relay._connect_and_listen = AsyncMock(side_effect=RuntimeError("redis dns not ready"))
+
+        async def fake_wait_for(awaitable, timeout):
+            awaitable.close()
+            relay._stop_event.set()
+            return None
+
+        with patch("services.gateway.websocket_relay.asyncio.wait_for", side_effect=fake_wait_for):
+            await relay._run_forever()
+
+        relay._connect_and_listen.assert_awaited_once()
+
 
 class TestAlpacaNormalizeTradeId:
     """Verify that integer trade_id from Alpaca is cast to str."""

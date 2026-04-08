@@ -16,17 +16,21 @@ import json
 import logging
 import signal
 import sys
+from contextlib import asynccontextmanager, suppress
+from typing import AsyncGenerator
 
 import redis.asyncio as aioredis
+from fastapi import FastAPI
 
+from core.alerts import dispatch_alert
 from core.config import get_settings
+from core.correlation_middleware import CorrelationIdMiddleware
+from core.health import check_alpaca_data, check_redis, finalize_health_payload
+from core.logging import configure_logging
 from core.models.entities import TickData, UnifiedCandle, UnifiedOrderBook, UnifiedQuote
 from services.market_data.providers.alpaca import AlpacaStreamClient
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s — %(message)s",
-)
+configure_logging("market-data")
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
@@ -123,6 +127,75 @@ class MarketDataService:
 
     async def _on_error(self, error: dict) -> None:
         logger.error("Stream error: %s", error)
+        await dispatch_alert(
+            title="market-data stream error",
+            message=f"Market data stream error received: {error}",
+            severity="warning",
+            service="market-data",
+            details=error,
+            dedupe_key=f"market-data:stream-error:{error.get('reason', 'unknown')}",
+        )
+
+    async def health_snapshot(self) -> dict:
+        redis_check = {"status": "disabled"}
+        if self._redis is not None:
+            redis_check = await check_redis(settings.redis_url.get_secret_value())
+
+        alpaca_check = await check_alpaca_data()
+        stream_checks = {
+            "equity_stream": {
+                "status": "ok" if self._running else "idle",
+                "seconds_since_last_message": self._equity_stream.seconds_since_last_message,
+            },
+            "crypto_stream": {
+                "status": "ok" if self._running else "idle",
+                "seconds_since_last_message": self._crypto_stream.seconds_since_last_message,
+            },
+        }
+        return await finalize_health_payload(
+            "market-data",
+            {
+                "redis": redis_check,
+                "alpaca_data": alpaca_check,
+                **stream_checks,
+            },
+        )
+
+
+def _log_task_failure(task: asyncio.Task) -> None:
+    with suppress(asyncio.CancelledError):
+        exc = task.exception()
+        if exc is not None:
+            logger.exception("Market data background task crashed", exc_info=exc)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator:
+    service = MarketDataService()
+    task = asyncio.create_task(service.start())
+    task.add_done_callback(_log_task_failure)
+    app.state.service = service
+    app.state.service_task = task
+    yield
+    await service.stop()
+    if not task.done():
+        task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+
+app = FastAPI(
+    title=f"{settings.app_name} Market Data Service",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+app.add_middleware(CorrelationIdMiddleware)
+
+
+@app.get("/health")
+async def health() -> dict:
+    service: MarketDataService = app.state.service
+    return await service.health_snapshot()
 
 
 async def _main() -> None:

@@ -1,171 +1,367 @@
-import { Component, inject, Output, EventEmitter, OnInit, OnDestroy } from '@angular/core';
-import { Subscription } from 'rxjs';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  EventEmitter,
+  OnDestroy,
+  OnInit,
+  Output,
+  inject,
+} from '@angular/core';
+import { toSignal } from '@angular/core/rxjs-interop';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
+import { Subscription } from 'rxjs';
 import { Store } from '@ngrx/store';
-import { selectWatchSymbols, selectAllQuotes, selectWsConnected } from '../../store/market-data/market-data.selectors';
-import { addWatchSymbol, removeWatchSymbol } from '../../store/market-data/market-data.actions';
+import {
+  selectAllQuotes,
+  selectWatchSymbols,
+  selectWsConnected,
+} from '../../store/market-data/market-data.selectors';
+import {
+  addWatchSymbol,
+  removeWatchSymbol,
+} from '../../store/market-data/market-data.actions';
+import { LiveQuote } from '../../shared/models/market-data.model';
+import { AppIconComponent } from '../../shared/ui/app-icon.component';
 
 @Component({
   selector: 'app-watchlist',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [CommonModule, FormsModule, AppIconComponent],
   template: `
     <div class="watchlist">
-      <div class="watchlist-header">
-        <span class="watchlist-title">Watchlist</span>
-        <span class="ws-dot" [class.connected]="wsConnected$ | async" [title]="(wsConnected$ | async) ? 'Live' : 'Disconnected'"></span>
+      <div class="watchlist__header">
+        <div>
+          <p class="watchlist__eyebrow">Radar</p>
+          <h3>Watchlist</h3>
+        </div>
+        <div class="watchlist__status" [class.connected]="wsConnected()">
+          <span></span>
+          {{ wsConnected() ? 'Live' : 'Offline' }}
+        </div>
       </div>
 
-      <div class="add-symbol">
+      <label class="watchlist__input">
+        <app-icon name="plus" [size]="14"></app-icon>
         <input
           [(ngModel)]="newSymbol"
           (keyup.enter)="addSymbol()"
-          placeholder="Add symbol…"
-          maxlength="10"
+          maxlength="12"
+          placeholder="Add symbol"
         />
-        <button (click)="addSymbol()" [disabled]="!newSymbol.trim()">+</button>
-      </div>
+        <button type="button" (click)="addSymbol()" [disabled]="!newSymbol.trim()">Add</button>
+      </label>
 
-      <ul class="symbol-list">
-        @for (symbol of symbols$ | async; track symbol) {
-          @let quote = (allQuotes$ | async)?.[symbol];
-          <li
-            class="symbol-row"
+      <div class="watchlist__list">
+        @for (symbol of symbols(); track symbol) {
+          @let quote = allQuotes()[symbol];
+          <button
+            type="button"
+            class="watchlist__row"
             [class.selected]="selectedSymbol === symbol"
             (click)="select(symbol)"
           >
-            <div class="symbol-left">
-              <span class="symbol-name">{{ symbol }}</span>
-              @if (quote) {
-                <span class="spread">{{ quote.spread | number:'1.2-4' }} spread</span>
-              }
+            <div class="watchlist__left">
+              <strong>{{ symbol }}</strong>
+              <span>
+                @if (quote) {
+                  {{ formatSpread(quote.spread) }} spread
+                } @else {
+                  Waiting for quote
+                }
+              </span>
             </div>
-            <div class="symbol-right">
+            <div class="watchlist__right">
               @if (quote) {
-                <span class="price" [class.up]="priceDirMap[symbol] === 1" [class.down]="priceDirMap[symbol] === -1">
-                  {{ (quote.lastPrice ?? quote.bidPrice) | number:'1.2-2' }}
-                </span>
+                <div class="watchlist__price">
+                  <span
+                    [class.positive]="priceDirMap[symbol] === 1"
+                    [class.negative]="priceDirMap[symbol] === -1"
+                  >
+                    {{ formatPrice(quote.lastPrice ?? quote.bidPrice) }}
+                  </span>
+                </div>
               } @else {
-                <span class="price-placeholder">—</span>
+                <span class="watchlist__placeholder">—</span>
               }
-              <button class="remove-btn" (click)="remove(symbol, $event)" title="Remove">×</button>
+              <button type="button" class="watchlist__remove" (click)="remove(symbol, $event)">
+                <app-icon name="alert" [size]="13"></app-icon>
+              </button>
             </div>
-          </li>
+          </button>
         }
-      </ul>
+
+        @if (symbols().length === 0) {
+          <div class="watchlist__empty">
+            <app-icon name="watchlist" [size]="18"></app-icon>
+            <p>Add a symbol to start tracking live quotes.</p>
+          </div>
+        }
+      </div>
     </div>
   `,
   styles: [`
     .watchlist {
-      background: #161b22;
-      border: 1px solid #30363d;
-      border-radius: 8px;
       display: flex;
       flex-direction: column;
+      gap: 0.9rem;
       height: 100%;
+      min-height: 18rem;
     }
-    .watchlist-header {
-      align-items: center;
-      border-bottom: 1px solid #30363d;
+
+    .watchlist__header {
+      align-items: flex-start;
       display: flex;
       justify-content: space-between;
-      padding: 0.75rem 1rem;
+      gap: 0.75rem;
     }
-    .watchlist-title { color: #c9d1d9; font-size: 0.875rem; font-weight: 600; }
-    .ws-dot {
-      background: #6e7681;
-      border-radius: 50%;
-      height: 8px;
-      width: 8px;
-      transition: background 0.3s;
-      &.connected { background: #3fb950; box-shadow: 0 0 6px #3fb950; }
-    }
-    .add-symbol {
-      display: flex;
-      gap: 0.5rem;
-      padding: 0.625rem 0.75rem;
-      border-bottom: 1px solid #21262d;
-    }
-    .add-symbol input {
-      background: #0d1117;
-      border: 1px solid #30363d;
-      border-radius: 4px;
-      color: #e6edf3;
-      flex: 1;
-      font-size: 0.875rem;
-      padding: 0.25rem 0.5rem;
+
+    .watchlist__eyebrow {
+      color: var(--text-soft);
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.1em;
       text-transform: uppercase;
-      &:focus { outline: none; border-color: #58a6ff; }
     }
-    .add-symbol button {
-      background: #238636;
-      border: none;
-      border-radius: 4px;
-      color: #fff;
-      cursor: pointer;
+
+    .watchlist__header h3 {
+      color: var(--text-strong);
       font-size: 1rem;
-      line-height: 1;
-      padding: 0.25rem 0.625rem;
-      &:disabled { opacity: 0.4; cursor: not-allowed; }
-      &:hover:not(:disabled) { background: #2ea043; }
+      margin-top: 0.25rem;
     }
-    .symbol-list { list-style: none; overflow-y: auto; flex: 1; }
-    .symbol-row {
+
+    .watchlist__status {
       align-items: center;
-      border-bottom: 1px solid #21262d;
-      cursor: pointer;
-      display: flex;
-      justify-content: space-between;
-      padding: 0.625rem 0.75rem;
-      transition: background 0.1s;
-      &:hover { background: rgba(255,255,255,0.04); }
-      &.selected { background: rgba(88,166,255,0.08); }
-      &:last-child { border-bottom: none; }
+      color: var(--text-muted);
+      display: inline-flex;
+      font-size: 0.78rem;
+      font-weight: 600;
+      gap: 0.45rem;
     }
-    .symbol-left { display: flex; flex-direction: column; gap: 0.125rem; }
-    .symbol-name { color: #e6edf3; font-size: 0.9375rem; font-weight: 600; }
-    .spread { color: #6e7681; font-size: 0.6875rem; }
-    .symbol-right { align-items: center; display: flex; gap: 0.5rem; }
-    .price { color: #e6edf3; font-size: 0.9375rem; font-weight: 600; font-variant-numeric: tabular-nums; }
-    .price.up { color: #3fb950; }
-    .price.down { color: #f85149; }
-    .price-placeholder { color: #6e7681; font-size: 0.875rem; }
-    .remove-btn {
+
+    .watchlist__status span {
+      background: var(--warning-300);
+      border-radius: 999px;
+      box-shadow: 0 0 12px rgba(247, 191, 83, 0.32);
+      height: 0.45rem;
+      width: 0.45rem;
+    }
+
+    .watchlist__status.connected span {
+      background: var(--positive-300);
+      box-shadow: 0 0 12px rgba(95, 226, 161, 0.32);
+    }
+
+    .watchlist__input {
+      align-items: center;
+      background: color-mix(in srgb, var(--surface-4) 78%, transparent);
+      border: 1px solid var(--border-subtle);
+      border-radius: 1rem;
+      color: var(--text-muted);
+      display: flex;
+      gap: 0.6rem;
+      min-height: 2.9rem;
+      padding: 0.35rem 0.4rem 0.35rem 0.8rem;
+    }
+
+    .watchlist__input input {
       background: transparent;
       border: none;
-      color: #6e7681;
+      color: var(--text-strong);
+      outline: none;
+      text-transform: uppercase;
+      width: 100%;
+    }
+
+    .watchlist__input button,
+    .watchlist__remove,
+    .watchlist__row {
+      font: inherit;
+    }
+
+    .watchlist__input button {
+      align-items: center;
+      background: linear-gradient(135deg, var(--accent-500), var(--accent-400));
+      border: none;
+      border-radius: 0.9rem;
+      color: var(--accent-contrast);
       cursor: pointer;
-      font-size: 1rem;
-      line-height: 1;
-      padding: 0.125rem 0.25rem;
-      &:hover { color: #f85149; }
+      font-size: 0.82rem;
+      font-weight: 700;
+      min-height: 2.2rem;
+      padding: 0 0.9rem;
+    }
+
+    .watchlist__input button:disabled {
+      cursor: not-allowed;
+      opacity: 0.45;
+    }
+
+    .watchlist__list {
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      gap: 0.55rem;
+      min-height: 0;
+      overflow: auto;
+    }
+
+    .watchlist__row {
+      align-items: center;
+      background: color-mix(in srgb, var(--surface-4) 72%, transparent);
+      border: 1px solid transparent;
+      border-radius: 1rem;
+      color: inherit;
+      cursor: pointer;
+      display: flex;
+      gap: 0.75rem;
+      justify-content: space-between;
+      padding: 0.9rem;
+      text-align: left;
+      transition: border-color 140ms ease, background 140ms ease, transform 140ms ease;
+      width: 100%;
+    }
+
+    .watchlist__row:hover,
+    .watchlist__row.selected {
+      background: color-mix(in srgb, var(--surface-5) 80%, transparent);
+      border-color: color-mix(in srgb, var(--accent-400) 32%, var(--border-subtle));
+      transform: translateY(-1px);
+    }
+
+    .watchlist__left {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      min-width: 0;
+    }
+
+    .watchlist__left strong {
+      color: var(--text-strong);
+      font-size: 0.93rem;
+      letter-spacing: 0.02em;
+    }
+
+    .watchlist__left span {
+      color: var(--text-muted);
+      font-size: 0.74rem;
+    }
+
+    .watchlist__right {
+      align-items: center;
+      display: flex;
+      gap: 0.55rem;
+    }
+
+    .watchlist__price {
+      display: flex;
+      justify-content: flex-end;
+      min-width: 4.75rem;
+    }
+
+    .watchlist__price span {
+      color: var(--text-strong);
+      font-size: 0.92rem;
+      font-variant-numeric: tabular-nums;
+      font-weight: 700;
+    }
+
+    .watchlist__placeholder {
+      color: var(--text-soft);
+      font-size: 0.9rem;
+      min-width: 4rem;
+      text-align: right;
+    }
+
+    .watchlist__remove {
+      align-items: center;
+      background: transparent;
+      border: none;
+      border-radius: 999px;
+      color: var(--text-soft);
+      cursor: pointer;
+      display: inline-flex;
+      justify-content: center;
+      padding: 0.35rem;
+    }
+
+    .watchlist__remove:hover {
+      color: var(--negative-300);
+    }
+
+    .watchlist__empty {
+      align-items: center;
+      color: var(--text-muted);
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      gap: 0.75rem;
+      justify-content: center;
+      min-height: 12rem;
+      text-align: center;
     }
   `],
+  changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class WatchlistComponent implements OnInit, OnDestroy {
   private readonly store = inject(Store);
+  private readonly priceFormatter = new Intl.NumberFormat('en-US', {
+    maximumFractionDigits: 2,
+    minimumFractionDigits: 2,
+  });
+  private readonly spreadFormatter = new Intl.NumberFormat('en-US', {
+    maximumFractionDigits: 4,
+    minimumFractionDigits: 2,
+  });
 
   @Output() symbolSelected = new EventEmitter<string>();
 
-  readonly symbols$ = this.store.select(selectWatchSymbols);
-  readonly allQuotes$ = this.store.select(selectAllQuotes);
-  readonly wsConnected$ = this.store.select(selectWsConnected);
+  readonly symbols = toSignal(this.store.select(selectWatchSymbols), {
+    initialValue: [] as string[],
+  });
+  readonly allQuotes = toSignal(this.store.select(selectAllQuotes), {
+    initialValue: {} as Record<string, LiveQuote>,
+  });
+  readonly wsConnected = toSignal(this.store.select(selectWsConnected), {
+    initialValue: false,
+  });
 
   newSymbol = '';
   selectedSymbol = '';
-  // priceDirMap is updated via subscription (not in the template) to avoid
-  // NG0100 ExpressionChangedAfterItHasBeenCheckedError caused by side effects
-  // in template expressions.
   priceDirMap: Record<string, 1 | -1 | 0> = {};
   private prevPrices: Record<string, number> = {};
   private quotesSub?: Subscription;
 
+  private isFinitePrice(value: number | null | undefined): value is number {
+    return typeof value === 'number' && Number.isFinite(value);
+  }
+
+  formatPrice(value: number | null | undefined): string {
+    if (!this.isFinitePrice(value)) {
+      return '—';
+    }
+
+    return this.priceFormatter.format(value);
+  }
+
+  formatSpread(value: number | null | undefined): string {
+    if (!this.isFinitePrice(value)) {
+      return '—';
+    }
+
+    return this.spreadFormatter.format(value);
+  }
+
   ngOnInit(): void {
-    this.quotesSub = this.allQuotes$.subscribe(quotes => {
+    this.quotesSub = this.store.select(selectAllQuotes).subscribe((quotes) => {
       for (const [symbol, quote] of Object.entries(quotes)) {
-        if (!quote) continue;
+        if (!quote) {
+          continue;
+        }
         const price = quote.lastPrice ?? quote.bidPrice;
+        if (!this.isFinitePrice(price)) {
+          continue;
+        }
         const prev = this.prevPrices[symbol];
         this.prevPrices[symbol] = price;
         if (prev !== undefined) {
@@ -180,9 +376,11 @@ export class WatchlistComponent implements OnInit, OnDestroy {
   }
 
   addSymbol(): void {
-    const s = this.newSymbol.trim().toUpperCase();
-    if (!s) return;
-    this.store.dispatch(addWatchSymbol({ symbol: s }));
+    const symbol = this.newSymbol.trim().toUpperCase();
+    if (!symbol) {
+      return;
+    }
+    this.store.dispatch(addWatchSymbol({ symbol }));
     this.newSymbol = '';
   }
 
@@ -199,5 +397,4 @@ export class WatchlistComponent implements OnInit, OnDestroy {
     this.selectedSymbol = symbol;
     this.symbolSelected.emit(symbol);
   }
-
 }

@@ -26,7 +26,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from services.strategy.types.ml_signal_base import MLSignalBase, _N_BASE_FEATURES
+from services.strategy.types.ml_signal_base import (
+    MLSignalBase,
+    _CROSS_ASSET_FEATURE_NAMES,
+    _N_BASE_FEATURES,
+)
 from services.strategy.types.ml_signal_swing import MLSignalSwing
 from services.strategy.types.ml_signal_intraday import (
     MLSignalIntraday,
@@ -223,6 +227,10 @@ class TestMLSignalIntradayFeatures:
         s = _make_intraday()
         assert s._get_n_features() == 18 == _N_INTRADAY_FEATURES
 
+    def test_cross_asset_features_extend_intraday_feature_count_when_enabled(self):
+        s = _make_intraday(_intraday_config(cross_asset_features_enabled=True))
+        assert s._get_n_features() == _N_INTRADAY_FEATURES + len(_CROSS_ASSET_FEATURE_NAMES)
+
     def test_feature_names_include_session_names(self):
         s = _make_intraday()
         names = s._get_feature_names()
@@ -380,8 +388,8 @@ class TestMLSignalIntradayForceFlat:
             session_close_buffer_bars=2,
         ))
         self._inject_position(s)
-        # 2 bars before 16:00 at 30m per bar = ~15:00 UTC
-        close_time = datetime(2024, 1, 2, 15, 0, tzinfo=timezone.utc)
+        # 2 bars before 16:00 ET at 30m per bar = 15:00 ET = 20:00 UTC in January
+        close_time = datetime(2024, 1, 2, 20, 0, tzinfo=timezone.utc)
         signals = s.on_bar(_intraday_bar(100.0, dt=close_time))
         assert any(s.signal_context.get("exit_reason") == "session_close" for s in signals), \
             f"Expected session_close signal, got: {signals}"
@@ -392,8 +400,8 @@ class TestMLSignalIntradayForceFlat:
             session_close_buffer_bars=2,
         ))
         self._inject_position(s)
-        # 10:00 — well before session end, no force-flat expected
-        early_time = datetime(2024, 1, 2, 10, 0, tzinfo=timezone.utc)
+        # 10:00 ET — well before session end, no force-flat expected
+        early_time = datetime(2024, 1, 2, 15, 0, tzinfo=timezone.utc)
         # Patch out the base class on_bar to suppress signal generation
         with patch.object(MLSignalBase, "on_bar", return_value=[]):
             signals = s.on_bar(_intraday_bar(100.0, dt=early_time))
@@ -406,7 +414,7 @@ class TestMLSignalIntradayForceFlat:
             session_close_buffer_bars=2,
         ))
         self._inject_position(s)
-        close_time = datetime(2024, 1, 2, 15, 0, tzinfo=timezone.utc)
+        close_time = datetime(2024, 1, 2, 20, 0, tzinfo=timezone.utc)
         signals = s.on_bar(_intraday_bar(100.0, dt=close_time))
         force_flat = [sg for sg in signals if sg.signal_context.get("exit_reason") == "session_close"]
         assert len(force_flat) == 1
@@ -418,7 +426,7 @@ class TestMLSignalIntradayForceFlat:
             session_close_buffer_bars=2,
         ))
         self._inject_position(s)
-        close_time = datetime(2024, 1, 2, 15, 0, tzinfo=timezone.utc)
+        close_time = datetime(2024, 1, 2, 20, 0, tzinfo=timezone.utc)
         signals = s.on_bar(_intraday_bar(100.0, dt=close_time))
         force_flat = [sg for sg in signals if sg.signal_context.get("exit_reason") == "session_close"]
         assert force_flat[0].side == OrderSide.SELL

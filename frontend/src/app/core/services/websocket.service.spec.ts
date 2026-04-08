@@ -198,6 +198,15 @@ describe('WebSocketService', () => {
   });
 
   describe('channel() wildcard matching', () => {
+    it('can listen without auto-subscribing the pattern', () => {
+      service.connect();
+      fakeWs.open();
+
+      service.channel('market.quote.*', false).subscribe();
+
+      expect(fakeWs.sent.length).toBe(0);
+    });
+
     it('matches exact channel', () => {
       const match = (service as any).matchesChannel('market.quote.AAPL', 'market.quote.AAPL');
       expect(match).toBeTrue();

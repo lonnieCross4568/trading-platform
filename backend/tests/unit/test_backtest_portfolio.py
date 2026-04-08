@@ -23,6 +23,7 @@ def _fill(
     price=Decimal("100.00"),
     commission=Decimal("0.50"),
     ts=None,
+    signal_context=None,
 ) -> FillEvent:
     return FillEvent(
         timestamp=ts or TS,
@@ -31,6 +32,7 @@ def _fill(
         quantity=qty,
         price=price,
         commission=commission,
+        signal_context=signal_context or {},
         fill=None,
     )
 
@@ -104,6 +106,59 @@ class TestSellFill:
         # Cash increases (short proceeds added), but no trade record since no position
         assert len(p.closed_trades) == 0
 
+    def test_exit_sell_with_no_position_is_ignored_not_short(self):
+        # A SELL fill that carries exit_reason but has no matching open long is
+        # a duplicate exit fill.  The guard must silently discard it rather than
+        # opening an unintended short position (BUG-01).
+        p = BacktestPortfolio(Decimal("10000"))
+        initial_cash = p.cash
+        exit_fill = FillEvent(
+            timestamp=TS,
+            symbol="AAPL",
+            side=OrderSide.SELL,
+            quantity=Decimal("100"),
+            price=Decimal("110.00"),
+            commission=Decimal("0"),
+            signal_context={"exit_reason": "take_profit"},
+            fill=None,
+        )
+        p.apply_fill(exit_fill)
+        # Cash must not change and no short position must be opened.
+        assert p.cash == initial_cash
+        assert "AAPL" not in p.open_positions
+        assert len(p.closed_trades) == 0
+
+    def test_exit_buy_with_no_position_is_ignored_not_long(self):
+        # A BUY fill that carries exit_reason but has no matching open short is
+        # a duplicate exit fill.  The guard must silently discard it rather than
+        # opening an unintended long position (BUG-01).
+        p = BacktestPortfolio(Decimal("10000"))
+        initial_cash = p.cash
+        exit_fill = FillEvent(
+            timestamp=TS,
+            symbol="AAPL",
+            side=OrderSide.BUY,
+            quantity=Decimal("100"),
+            price=Decimal("90.00"),
+            commission=Decimal("0"),
+            signal_context={"exit_reason": "stop_loss"},
+            fill=None,
+        )
+        p.apply_fill(exit_fill)
+        # Cash must not change and no long position must be opened.
+        assert p.cash == initial_cash
+        assert "AAPL" not in p.open_positions
+        assert len(p.closed_trades) == 0
+
+    def test_sell_adds_to_existing_short_and_reprices_average_cost(self):
+        p = BacktestPortfolio(Decimal("10000"))
+        p.apply_fill(_fill(side=OrderSide.SELL, qty=Decimal("50"), price=Decimal("100.00"), commission=Decimal("0")))
+        p.apply_fill(_fill(side=OrderSide.SELL, qty=Decimal("25"), price=Decimal("90.00"), commission=Decimal("0")))
+        pos = p.open_positions["AAPL"]
+        assert pos.is_short is True
+        assert pos.quantity == Decimal("75")
+        assert pos.avg_cost == Decimal("96.66666666666666666666666667")
+
     def test_net_pnl_on_trade_record_is_correct(self):
         p = BacktestPortfolio(Decimal("20000"))
         p.apply_fill(_fill(side=OrderSide.BUY, qty=Decimal("100"), price=Decimal("100.00"), commission=Decimal("0")))
@@ -111,6 +166,109 @@ class TestSellFill:
         trade = p.closed_trades[0]
         # gross pnl = (110-100)*100 - 5 + 5 = 1000; net pnl = (110-100)*100 - 5 = 995
         assert trade.net_pnl == Decimal("995.00")
+
+    def test_trade_record_preserves_entry_and_exit_signal_context(self):
+        p = BacktestPortfolio(Decimal("20000"))
+        p.apply_fill(_fill(
+            side=OrderSide.BUY,
+            qty=Decimal("100"),
+            price=Decimal("100.00"),
+            commission=Decimal("0"),
+            signal_context={
+                "entry_reason": "ml_signal_long",
+                "current_regime": "trending_up_low_vol",
+                "shap_top_features": [
+                    {
+                        "rank": 1,
+                        "feature": "macd_hist",
+                        "feature_value": 0.22,
+                        "shap_value": 0.31,
+                        "abs_shap_value": 0.31,
+                        "supports_entry": True,
+                    }
+                ],
+            },
+        ))
+        p.apply_fill(_fill(
+            side=OrderSide.SELL,
+            qty=Decimal("100"),
+            price=Decimal("110.00"),
+            commission=Decimal("0"),
+            ts=TS2,
+            signal_context={
+                "exit_reason": "take_profit",
+                "scale_out_stage": "tp1",
+            },
+        ))
+
+        trade = p.closed_trades[0]
+        assert trade.entry_signals["entry_reason"] == "ml_signal_long"
+        assert trade.entry_signals["current_regime"] == "trending_up_low_vol"
+        assert trade.entry_signals["shap_top_features"][0]["feature"] == "macd_hist"
+        assert trade.exit_signals["exit_reason"] == "take_profit"
+        assert trade.exit_signals["scale_out_stage"] == "tp1"
+
+    def test_trade_record_computes_pnl_attribution_fields(self):
+        p = BacktestPortfolio(Decimal("20000"))
+        p.apply_fill(_fill(
+            side=OrderSide.BUY,
+            qty=Decimal("100"),
+            price=Decimal("100.00"),
+            commission=Decimal("0"),
+            signal_context={
+                "entry_reason": "ml_signal_long",
+                "entry_signal_quality": 0.82,
+                "current_regime": "trending_up_low_vol",
+                "expected_fill_price": 99.8,
+            },
+        ))
+        p.apply_fill(_fill(
+            side=OrderSide.SELL,
+            qty=Decimal("100"),
+            price=Decimal("109.80"),
+            commission=Decimal("0"),
+            ts=TS2,
+            signal_context={
+                "exit_reason": "take_profit",
+                "expected_fill_price": 110.0,
+                "trigger_bar_high": 111.0,
+                "trigger_bar_low": 109.0,
+            },
+        ))
+
+        trade = p.closed_trades[0]
+        assert trade.entry_signal_quality == pytest.approx(0.82)
+        assert trade.regime_at_entry == "trending_up_low_vol"
+        assert trade.exit_timing_quality == pytest.approx(0.4)
+        assert trade.slippage_drag_bps == pytest.approx(40.0)
+
+    def test_partial_exit_allocates_entry_slippage_drag_proportionally(self):
+        p = BacktestPortfolio(Decimal("20000"))
+        p.apply_fill(_fill(
+            side=OrderSide.BUY,
+            qty=Decimal("100"),
+            price=Decimal("100.00"),
+            commission=Decimal("0"),
+            signal_context={"expected_fill_price": 99.8},
+        ))
+
+        p.apply_fill(_fill(
+            side=OrderSide.SELL,
+            qty=Decimal("40"),
+            price=Decimal("105.00"),
+            commission=Decimal("0"),
+            ts=TS2,
+            signal_context={
+                "exit_reason": "take_profit",
+                "expected_fill_price": 105.0,
+                "trigger_bar_high": 106.0,
+                "trigger_bar_low": 104.0,
+            },
+        ))
+
+        trade = p.closed_trades[0]
+        assert trade.slippage_drag_bps == pytest.approx(20.0)
+        assert p.open_positions["AAPL"].entry_slippage_drag_cost == Decimal("12")
 
 
 class TestEquityAndPositionsValue:
@@ -141,6 +299,22 @@ class TestEquityAndPositionsValue:
         ts, equity = p.equity_history[0]
         assert ts == TS
         assert equity == Decimal("10000")
+
+    def test_take_snapshot_records_exposure_zero_when_no_positions(self):
+        p = BacktestPortfolio(Decimal("10000"))
+        p.take_snapshot(TS)
+        assert len(p.exposure_history) == 1
+        _, exposure = p.exposure_history[0]
+        assert exposure == 0.0
+
+    def test_take_snapshot_records_exposure_with_open_position(self):
+        p = BacktestPortfolio(Decimal("10000"))
+        # Buy 100 shares @ $50 = $5000 notional → 50% exposure
+        p.apply_fill(_fill(qty=Decimal("100"), price=Decimal("50.00"), commission=Decimal("0")))
+        p.update_price("AAPL", Decimal("50.00"), TS)
+        p.take_snapshot(TS)
+        _, exposure = p.exposure_history[0]
+        assert abs(exposure - 0.5) < 0.01
 
     def test_initial_positions_value_is_zero(self):
         p = BacktestPortfolio(Decimal("10000"))
@@ -226,6 +400,13 @@ class TestStopTriggers:
         assert len(signals) == 1
         assert signals[0].signal_context["exit_reason"] == "take_profit"
 
+    def test_take_profit_uses_limit_order_at_target_price(self):
+        p = self._portfolio_with_position(tp=Decimal("110.00"))
+        signals = p.check_stop_triggers("AAPL", Decimal("111.00"), Decimal("100"), Decimal("105"), TS)
+        assert len(signals) == 1
+        assert signals[0].order_type == OrderType.LIMIT
+        assert signals[0].limit_price == Decimal("110.00")
+
     def test_take_profit_not_triggered_when_high_below(self):
         p = self._portfolio_with_position(tp=Decimal("110.00"))
         # high=109 < tp=110 → no trigger
@@ -245,10 +426,123 @@ class TestStopTriggers:
         signals = p.check_stop_triggers("AAPL", Decimal("100"), Decimal("89.00"), Decimal("95"), TS)
         assert signals[0].quantity == Decimal("100")
 
-    def test_signal_uses_market_order(self):
+    def test_signal_uses_stop_order(self):
         p = self._portfolio_with_position(stop=Decimal("90.00"))
         signals = p.check_stop_triggers("AAPL", Decimal("100"), Decimal("89.00"), Decimal("95"), TS)
-        assert signals[0].order_type == OrderType.MARKET
+        assert signals[0].order_type == OrderType.STOP
+        assert signals[0].stop_price == Decimal("90.00")
+
+    def test_trailing_stop_activates_then_triggers_on_later_bar(self):
+        p = self._portfolio_with_position()
+        pos = p.open_positions["AAPL"]
+        pos.trailing_stop_pct = Decimal("5.0")
+        pos.trailing_stop_activation_pct = Decimal("2.0")
+        pos.trailing_stop_anchor_price = Decimal("100.00")
+        pos.trailing_stop_active = False
+
+        signals = p.check_stop_triggers("AAPL", Decimal("103.00"), Decimal("99.50"), Decimal("102.00"), TS)
+        assert signals == []
+        assert pos.trailing_stop_active is True
+        assert pos.trailing_stop_anchor_price == Decimal("103.00")
+        assert pos.trailing_stop_price == Decimal("97.8500")
+
+        signals = p.check_stop_triggers("AAPL", Decimal("102.00"), Decimal("97.50"), Decimal("98.00"), TS2)
+        assert len(signals) == 1
+        assert signals[0].signal_context["exit_reason"] == "trailing_stop"
+        assert signals[0].order_type == OrderType.STOP
+        assert signals[0].stop_price == Decimal("97.8500")
+
+    def test_trailing_stop_does_not_use_same_bar_high_low_ordering(self):
+        p = self._portfolio_with_position()
+        pos = p.open_positions["AAPL"]
+        pos.trailing_stop_pct = Decimal("5.0")
+        pos.trailing_stop_activation_pct = Decimal("0")
+        pos.trailing_stop_anchor_price = Decimal("100.00")
+        pos.trailing_stop_active = True
+        pos.trailing_stop_price = Decimal("95.00")
+
+        signals = p.check_stop_triggers("AAPL", Decimal("110.00"), Decimal("94.90"), Decimal("100.00"), TS)
+        assert len(signals) == 1
+        assert signals[0].stop_price == Decimal("95.00")
+        assert pos.trailing_stop_price == Decimal("95.00")
+
+    def test_short_trailing_stop_triggers_on_reversal(self):
+        p = BacktestPortfolio(Decimal("20000"))
+        p.apply_fill(_fill(side=OrderSide.SELL, qty=Decimal("100"), price=Decimal("100.00"), commission=Decimal("0")))
+        pos = p.open_positions["AAPL"]
+        pos.trailing_stop_pct = Decimal("4.0")
+        pos.trailing_stop_activation_pct = Decimal("2.0")
+        pos.trailing_stop_anchor_price = Decimal("100.00")
+        pos.trailing_stop_active = False
+
+        signals = p.check_stop_triggers("AAPL", Decimal("100.50"), Decimal("97.00"), Decimal("98.00"), TS)
+        assert signals == []
+        assert pos.trailing_stop_active is True
+        assert pos.trailing_stop_anchor_price == Decimal("97.00")
+        assert pos.trailing_stop_price == Decimal("100.8800")
+
+        signals = p.check_stop_triggers("AAPL", Decimal("101.00"), Decimal("98.00"), Decimal("100.50"), TS2)
+        assert len(signals) == 1
+        assert signals[0].side == OrderSide.BUY
+        assert signals[0].signal_context["exit_reason"] == "trailing_stop"
+
+    def test_scale_out_take_profit_moves_stop_to_breakeven_and_trails_runner(self):
+        p = BacktestPortfolio(Decimal("20000"))
+        entry_fill = FillEvent(
+            timestamp=TS,
+            symbol="AAPL",
+            side=OrderSide.BUY,
+            quantity=Decimal("100"),
+            price=Decimal("100.00"),
+            commission=Decimal("0"),
+            signal_context={
+                "position_protection": {
+                    "take_profit_pct": 2.0,
+                    "stop_loss_pct": 1.0,
+                    "trailing_stop_pct": 1.0,
+                    "scale_out_enabled": True,
+                    "scale_out_fraction": 0.5,
+                    "move_stop_to_breakeven": True,
+                }
+            },
+            fill=None,
+        )
+        p.apply_fill(entry_fill)
+
+        signals = p.check_stop_triggers("AAPL", Decimal("103.00"), Decimal("100.50"), Decimal("102.00"), TS2)
+        assert len(signals) == 1
+        assert signals[0].signal_context["exit_reason"] == "take_profit"
+        assert signals[0].signal_context["scale_out_exit"] is True
+        assert signals[0].quantity == Decimal("50")
+
+        tp_fill = FillEvent(
+            timestamp=TS2,
+            symbol="AAPL",
+            side=OrderSide.SELL,
+            quantity=Decimal("50"),
+            price=Decimal("102.00"),
+            commission=Decimal("0"),
+            signal_context=signals[0].signal_context,
+            fill=None,
+        )
+        p.apply_fill(tp_fill)
+
+        pos = p.open_positions["AAPL"]
+        assert pos.quantity == Decimal("50")
+        assert pos.scale_out_taken is True
+        assert pos.take_profit_price is None
+        assert pos.stop_loss_price == Decimal("100.00")
+        assert pos.trailing_stop_active is True
+        assert pos.trailing_stop_price == Decimal("100.9800")
+
+        signals = p.check_stop_triggers("AAPL", Decimal("104.00"), Decimal("103.00"), Decimal("103.50"), datetime(2024, 3, 15, 15, 30))
+        assert signals == []
+        assert pos.trailing_stop_price == Decimal("102.9600")
+
+        signals = p.check_stop_triggers("AAPL", Decimal("103.20"), Decimal("102.90"), Decimal("103.00"), datetime(2024, 3, 15, 16, 0))
+        assert len(signals) == 1
+        assert signals[0].signal_context["exit_reason"] == "trailing_stop"
+        assert signals[0].quantity == Decimal("50")
 
 
 class TestClosePosition:

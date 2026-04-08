@@ -26,7 +26,7 @@ def _is_crypto(symbol: str) -> bool:
     return "/" in symbol or symbol.upper() in _CRYPTO_SYMBOLS
 
 
-@router.get("/quote/{symbol}")
+@router.get("/quote/{symbol:path}")
 async def get_quote(
     symbol: str,
     user_id: Annotated[str, Depends(get_current_user)],
@@ -38,10 +38,10 @@ async def get_quote(
     return {"symbol": symbol.upper(), "data": None, "cached": False}
 
 
-@router.get("/bars")
+@router.get("/bars/{symbol:path}")
 async def get_bars(
+    symbol: str,
     user_id: Annotated[str, Depends(get_current_user)],
-    symbol: str = Query(..., description="Ticker symbol, e.g. AAPL or BTC/USD"),
     timeframe: str = Query(default="5Min", description="Bar interval, e.g. 1Min, 5Min, 1Hour, 1Day"),
     limit: int = Query(default=100, ge=1, le=1000),
 ) -> list[dict]:
@@ -152,7 +152,7 @@ async def _get_crypto_bars(
     return candles
 
 
-@router.get("/orderbook/{symbol}")
+@router.get("/orderbook/{symbol:path}")
 async def get_orderbook(
     symbol: str,
     user_id: Annotated[str, Depends(get_current_user)],

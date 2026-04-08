@@ -4,10 +4,12 @@ Sentiment signal builder — maintains rolling EMA sentiment scores per symbol.
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from core.models.entities import NewsItem, SentimentSignal
+from core.models.enums import NewsImpactType
 
 
 class SentimentSignalBuilder:
@@ -18,7 +20,7 @@ class SentimentSignalBuilder:
 
     def __init__(self) -> None:
         self._signals: dict[str, SentimentSignal] = {}
-        self._history: dict[str, list[tuple[datetime, float]]] = {}
+        self._history: dict[str, list[tuple[datetime, float, NewsImpactType]]] = {}
 
     async def update(self, symbol: str, news_item: NewsItem) -> SentimentSignal:
         """Apply a new news item to the rolling sentiment signal for a symbol."""
@@ -43,14 +45,62 @@ class SentimentSignalBuilder:
         )
         self._signals[symbol] = signal
 
-        # Track history for windowed scoring
+        # Track history for windowed scoring — store published_at so old news is trimmed
+        pub_time = news_item.published_at
+        if pub_time.tzinfo is None:
+            pub_time = pub_time.replace(tzinfo=timezone.utc)
         history = self._history.setdefault(symbol, [])
-        history.append((now, decayed))
+        history.append((pub_time, decayed, news_item.impact_type))
         # Keep only last 24h
-        cutoff = now.timestamp() - 86400
-        self._history[symbol] = [(t, s) for t, s in history if t.timestamp() > cutoff]
+        cutoff = now - timedelta(seconds=86400)
+        self._history[symbol] = [(t, s, impact) for t, s, impact in history if t > cutoff]
+        trimmed_history = self._history[symbol]
+
+        score_1h, count_1h = self._window_metrics(trimmed_history, now - timedelta(hours=1))
+        score_4h, _ = self._window_metrics(trimmed_history, now - timedelta(hours=4))
+        score_24h, count_24h = self._window_metrics(trimmed_history, cutoff)
+        dominant_impact_type = self._dominant_impact_type(trimmed_history)
+
+        signal = SentimentSignal(
+            symbol=symbol,
+            rolling_score=round(rolling, 4),
+            score_1h=round(score_1h, 4),
+            score_4h=round(score_4h, 4),
+            score_24h=round(score_24h, 4),
+            news_count_1h=count_1h,
+            news_count_24h=count_24h,
+            dominant_impact_type=dominant_impact_type,
+            updated_at=now,
+        )
+        self._signals[symbol] = signal
 
         return signal
+
+    @staticmethod
+    def _window_metrics(
+        history: list[tuple[datetime, float, NewsImpactType]],
+        cutoff: datetime,
+    ) -> tuple[float, int]:
+        scores = [score for ts, score, _ in history if ts > cutoff]
+        return sum(scores), len(scores)
+
+    @staticmethod
+    def _dominant_impact_type(
+        history: list[tuple[datetime, float, NewsImpactType]],
+    ) -> NewsImpactType:
+        if not history:
+            return NewsImpactType.GENERAL
+
+        impact_weights: dict[NewsImpactType, float] = defaultdict(float)
+        impact_counts: dict[NewsImpactType, int] = defaultdict(int)
+        for _, score, impact in history:
+            impact_counts[impact] += 1
+            impact_weights[impact] += abs(score)
+
+        return max(
+            impact_counts,
+            key=lambda impact: (impact_counts[impact], impact_weights[impact], impact.value),
+        )
 
     def get_signal(self, symbol: str) -> SentimentSignal | None:
         return self._signals.get(symbol)

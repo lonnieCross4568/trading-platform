@@ -102,6 +102,9 @@ class CoinbaseBrokerConnector:
 
         Symbol must be a valid Coinbase product ID (e.g. "BTC-USD").
         """
+        if order.time_in_force == TimeInForce.MOC:
+            raise ValueError("MOC orders are not supported on Coinbase")
+
         side = _SIDE_MAP[order.side]
         client_order_id = order.client_order_id or str(order.id)
 

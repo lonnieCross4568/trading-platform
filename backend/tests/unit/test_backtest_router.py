@@ -86,10 +86,10 @@ def _make_result_row(job_id) -> MagicMock:
             "side": "buy",
             "quantity": 10.0,
             "entry_price": 150.0,
-            "exit_price": 158.0,
-            "gross_pnl": 80.0,
+            "exit_price": 140.0,
+            "gross_pnl": 100.0,
             "commission": 1.5,
-            "net_pnl": 78.5,
+            "net_pnl": 98.5,
             "hold_duration_minutes": 240.0,
             "exit_reason": "take_profit",
         }
@@ -99,6 +99,30 @@ def _make_result_row(job_id) -> MagicMock:
     row.risk_warnings = []
     row.created_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
     return row
+
+
+def test_sanitize_backtest_payload_replaces_non_finite_numbers():
+    from services.gateway.routers.backtests import _sanitize_backtest_payload
+
+    payload = {
+        "metrics": {
+            "sharpe_ratio": float("-inf"),
+            "profit_factor": float("inf"),
+            "sortino_ratio": float("nan"),
+        },
+        "per_symbol_metrics": [
+            {"symbol": "AAPL", "sharpe": float("-inf")},
+            {"symbol": "MSFT", "sharpe": 1.25},
+        ],
+    }
+
+    sanitized = _sanitize_backtest_payload(payload)
+
+    assert sanitized["metrics"]["sharpe_ratio"] is None
+    assert sanitized["metrics"]["profit_factor"] is None
+    assert sanitized["metrics"]["sortino_ratio"] is None
+    assert sanitized["per_symbol_metrics"][0]["sharpe"] is None
+    assert sanitized["per_symbol_metrics"][1]["sharpe"] == 1.25
 
 
 # ── Router test class ─────────────────────────────────────────────────────────
@@ -236,6 +260,12 @@ class TestBacktestRouter:
         data = resp.json()
         assert data["total"] == 1
         assert data["trades"][0]["symbol"] == "AAPL"
+        assert data["trades"][0]["side"] == "sell"
+        assert data["trades"][0]["exit_side"] == "buy"
+        assert data["trades"][0]["entry_signal_quality"] is None
+        assert data["trades"][0]["exit_timing_quality"] is None
+        assert data["trades"][0]["slippage_drag_bps"] == 0.0
+        assert data["trades"][0]["regime_at_entry"] is None
 
     def test_get_trades_symbol_filter(self):
         job_id = uuid.uuid4()
@@ -254,6 +284,35 @@ class TestBacktestRouter:
         data = resp.json()
         assert data["total"] == 1
         assert data["trades"][0]["symbol"] == "AAPL"
+
+    def test_get_trades_preserves_new_direction_and_exit_side_fields(self):
+        job_id = uuid.uuid4()
+        job = _make_job_row(job_id=job_id, status="completed")
+        result = _make_result_row(job_id)
+        result.trade_records = [
+            {
+                **result.trade_records[0],
+                "side": "sell",
+                "exit_side": "buy",
+                "entry_signal_quality": 0.88,
+                "exit_timing_quality": 0.34,
+                "slippage_drag_bps": 18.5,
+                "regime_at_entry": "trending_up_low_vol",
+            }
+        ]
+        self.mock_repo.get_for_user = AsyncMock(return_value=job)
+        self.mock_repo.get_result = AsyncMock(return_value=result)
+
+        resp = self.client.get(f"/backtests/{job_id}/trades", headers=_auth())
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["trades"][0]["side"] == "sell"
+        assert data["trades"][0]["exit_side"] == "buy"
+        assert data["trades"][0]["entry_signal_quality"] == pytest.approx(0.88)
+        assert data["trades"][0]["exit_timing_quality"] == pytest.approx(0.34)
+        assert data["trades"][0]["slippage_drag_bps"] == pytest.approx(18.5)
+        assert data["trades"][0]["regime_at_entry"] == "trending_up_low_vol"
 
     # ── POST /backtests/{job_id}/cancel ────────────────────────────────────────
 
@@ -532,3 +591,131 @@ class TestEventQueueOrdering:
         # Both pop without TypeError and seq order is preserved
         assert first[1] == 0
         assert second[1] == 1
+
+
+# ── Background runner failure path tests ─────────────────────────────────────
+
+
+class TestBackgroundRunnerFailurePath:
+    """SILENT-06: _run_backtest_bg must update job status to 'failed' on crash."""
+
+    def _make_session_ctx(self, job_row):
+        """Return an async context manager that yields a mock session."""
+        session = MagicMock()
+        session.get = AsyncMock(return_value=job_row)
+        session.commit = AsyncMock()
+        session.rollback = AsyncMock()
+        session.add = MagicMock()
+        session.flush = AsyncMock()
+        mock_ctx = MagicMock()
+        mock_ctx.__aenter__ = AsyncMock(return_value=session)
+        mock_ctx.__aexit__ = AsyncMock(return_value=False)
+        return mock_ctx, session
+
+    @pytest.mark.asyncio
+    async def test_engine_crash_updates_status_to_failed(self):
+        """When BacktestEngine.run() raises, job status must be set to 'failed'."""
+        import asyncio
+        from services.gateway.routers.backtests import _run_backtest_bg
+
+        job_id = uuid.uuid4()
+        job_row = _make_job_row(job_id=job_id, status="running")
+        job_row.config = {
+            "strategy_version_id": str(VERSION_ID),
+            "start_date": "2025-01-01",
+            "end_date": "2025-03-01",
+            "symbols": ["AAPL"],
+            "initial_capital": "10000",
+            "data_granularity": "1Day",
+        }
+        job_row.strategy_id = STRATEGY_ID
+
+        main_ctx, main_session = self._make_session_ctx(job_row)
+        err_ctx, err_session = self._make_session_ctx(job_row)
+
+        update_calls: list[tuple] = []
+
+        async def mock_update_status(jid, status, **kwargs):
+            update_calls.append((jid, status, kwargs))
+
+        from core.repositories.backtest_repository import BacktestRepository
+        main_repo = MagicMock(spec=BacktestRepository)
+        main_repo.update_status = mock_update_status
+        err_repo = MagicMock(spec=BacktestRepository)
+        err_repo.update_status = mock_update_status
+
+        session_call_count = 0
+
+        def mock_factory():
+            nonlocal session_call_count
+            session_call_count += 1
+            return main_ctx if session_call_count == 1 else err_ctx
+
+        def mock_repo_factory(session):
+            return main_repo if session is main_session else err_repo
+
+        with (
+            patch("services.gateway.routers.backtests.AsyncSessionFactory", mock_factory),
+            patch("services.gateway.routers.backtests.BacktestRepository", mock_repo_factory),
+            patch("services.gateway.routers.backtests.load_strategy_from_db",
+                  new=AsyncMock(side_effect=RuntimeError("strategy load failed"))),
+        ):
+            await _run_backtest_bg(str(job_id), USER_ID)
+
+        failed_calls = [(jid, s) for jid, s, _ in update_calls if s == "failed"]
+        assert len(failed_calls) >= 1, "Status must be updated to 'failed' on crash"
+        assert failed_calls[0][0] == job_id
+
+    @pytest.mark.asyncio
+    async def test_engine_crash_persists_error_message(self):
+        """The error message from the exception must be stored in the DB row."""
+        from services.gateway.routers.backtests import _run_backtest_bg
+
+        job_id = uuid.uuid4()
+        job_row = _make_job_row(job_id=job_id, status="running")
+        job_row.config = {
+            "strategy_version_id": str(VERSION_ID),
+            "start_date": "2025-01-01",
+            "end_date": "2025-03-01",
+            "symbols": ["AAPL"],
+            "initial_capital": "10000",
+            "data_granularity": "1Day",
+        }
+        job_row.strategy_id = STRATEGY_ID
+
+        main_ctx, main_session = self._make_session_ctx(job_row)
+        err_ctx, err_session = self._make_session_ctx(job_row)
+
+        update_calls: list[tuple] = []
+
+        async def mock_update_status(jid, status, **kwargs):
+            update_calls.append((jid, status, kwargs))
+
+        from core.repositories.backtest_repository import BacktestRepository
+        main_repo = MagicMock(spec=BacktestRepository)
+        main_repo.update_status = mock_update_status
+        err_repo = MagicMock(spec=BacktestRepository)
+        err_repo.update_status = mock_update_status
+
+        session_call_count = 0
+
+        def mock_factory():
+            nonlocal session_call_count
+            session_call_count += 1
+            return main_ctx if session_call_count == 1 else err_ctx
+
+        def mock_repo_factory(session):
+            return main_repo if session is main_session else err_repo
+
+        error_msg = "data feed timeout after 30s"
+        with (
+            patch("services.gateway.routers.backtests.AsyncSessionFactory", mock_factory),
+            patch("services.gateway.routers.backtests.BacktestRepository", mock_repo_factory),
+            patch("services.gateway.routers.backtests.load_strategy_from_db",
+                  new=AsyncMock(side_effect=RuntimeError(error_msg))),
+        ):
+            await _run_backtest_bg(str(job_id), USER_ID)
+
+        failed_kwargs = [kw for _, s, kw in update_calls if s == "failed"]
+        assert len(failed_kwargs) >= 1
+        assert error_msg in failed_kwargs[0].get("error_message", "")

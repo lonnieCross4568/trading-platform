@@ -196,7 +196,7 @@ async def list_versions(
     return [_version_to_dict(v) for v in versions]
 
 
-@router.delete("/{strategy_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{strategy_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
 async def delete_strategy(
     strategy_id: uuid.UUID,
     user_id: Annotated[str, Depends(get_current_user)],

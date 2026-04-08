@@ -18,7 +18,7 @@ def _mock_session() -> MagicMock:
     session = MagicMock()
     session.add = MagicMock()
     session.flush = AsyncMock()
-    session.delete = MagicMock()
+    session.delete = AsyncMock()
     session.get = AsyncMock()
     session.execute = AsyncMock()
     return session
@@ -104,7 +104,7 @@ class TestBaseRepository:
         repo = UserRepository(session)
         await repo.delete(user)
 
-        session.delete.assert_called_once_with(user)
+        session.delete.assert_awaited_once_with(user)
         session.flush.assert_awaited_once()
 
 

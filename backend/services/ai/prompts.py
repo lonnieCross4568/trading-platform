@@ -52,6 +52,11 @@ Current Market Regime: {context.current_regime}
 {json.dumps(context.order_book_stats, indent=2)}
 ```
 
+## Recent Model Signal Drivers
+```json
+{json.dumps(context.signal_explainability, indent=2)}
+```
+
 ## Adjustable Parameters (with bounds)
 ```json
 {json.dumps(context.adjustable_parameters, indent=2)}

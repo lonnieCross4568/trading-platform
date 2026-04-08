@@ -9,6 +9,10 @@ export const removeWatchSymbol = createAction(
   '[MarketData] Remove Watch Symbol',
   props<{ symbol: string }>()
 );
+export const hydrateWatchSymbols = createAction(
+  '[MarketData] Hydrate Watch Symbols',
+  props<{ symbols: string[] }>()
+);
 
 export const wsConnected = createAction('[MarketData] WS Connected');
 export const wsDisconnected = createAction('[MarketData] WS Disconnected');
@@ -24,7 +28,7 @@ export const barReceived = createAction(
 
 export const loadBars = createAction(
   '[MarketData] Load Bars',
-  props<{ symbol: string }>()
+  props<{ symbol: string; timeframe?: string }>()
 );
 
 export const barsLoaded = createAction(

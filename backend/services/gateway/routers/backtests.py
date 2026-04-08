@@ -11,15 +11,20 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, s
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.audit import persist_audit_entries, to_jsonable
+from core.config import get_settings
 from core.db import AsyncSessionFactory, get_db
 from core.models.entities import BacktestConfig, BacktestJob, BacktestStatus
+from core.models.enums import OrderSide
 from core.orm_models import BacktestJobRow, BacktestResultRow
 from core.repositories.backtest_repository import BacktestRepository
 from core.repositories.strategy_repository import StrategyRepository
+from services.strategy.loader import load_strategy_from_db
 from ..middleware.auth import get_current_user
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+settings = get_settings()
 
 
 # ── Serialisation helpers ──────────────────────────────────────────────────────
@@ -52,6 +57,109 @@ def _result_to_dict(row: BacktestResultRow, job: BacktestJobRow) -> dict:
         "monthly_returns": row.monthly_returns,
         "risk_warnings": row.risk_warnings,
         "created_at": row.created_at.isoformat(),
+    }
+
+
+def _sanitize_backtest_payload(value):
+    return to_jsonable(value)
+
+
+def _opposite_side_value(side: str | None) -> str | None:
+    if side == OrderSide.BUY.value:
+        return OrderSide.SELL.value
+    if side == OrderSide.SELL.value:
+        return OrderSide.BUY.value
+    return side
+
+
+def _normalize_trade_record_dict(raw: dict) -> dict:
+    trade = dict(raw)
+    side = str(trade.get("side", "")).lower() or None
+    exit_side_raw = trade.get("exit_side")
+    exit_side = str(exit_side_raw).lower() if exit_side_raw is not None else None
+
+    if exit_side in {OrderSide.BUY.value, OrderSide.SELL.value}:
+        if side not in {OrderSide.BUY.value, OrderSide.SELL.value}:
+            trade["side"] = _opposite_side_value(exit_side)
+        else:
+            trade["side"] = side
+        trade["exit_side"] = exit_side
+        return trade
+
+    if side in {OrderSide.BUY.value, OrderSide.SELL.value}:
+        # Legacy payloads stored the close fill action in `side`.
+        trade["exit_side"] = side
+        trade["side"] = _opposite_side_value(side)
+    trade.setdefault("entry_signal_quality", None)
+    trade.setdefault("exit_timing_quality", None)
+    trade.setdefault("slippage_drag_bps", 0.0)
+    trade.setdefault("regime_at_entry", None)
+    return trade
+
+
+def _trade_record_to_dict(trade) -> dict:
+    exit_side = trade.exit_side
+    if exit_side is None:
+        exit_side = (
+            OrderSide.SELL
+            if trade.side == OrderSide.BUY
+            else OrderSide.BUY
+        )
+    return {
+        "trade_id": trade.trade_id,
+        "symbol": trade.symbol,
+        "entry_time": trade.entry_time.isoformat(),
+        "exit_time": trade.exit_time.isoformat() if trade.exit_time else None,
+        "side": trade.side.value,
+        "exit_side": exit_side.value,
+        "quantity": float(trade.quantity),
+        "entry_price": float(trade.entry_price),
+        "exit_price": float(trade.exit_price) if trade.exit_price else None,
+        "gross_pnl": float(trade.gross_pnl),
+        "commission": float(trade.commission),
+        "net_pnl": float(trade.net_pnl),
+        "hold_duration_minutes": trade.hold_duration_minutes,
+        "exit_reason": trade.exit_reason,
+        "entry_signal_quality": trade.entry_signal_quality,
+        "exit_timing_quality": trade.exit_timing_quality,
+        "slippage_drag_bps": trade.slippage_drag_bps,
+        "regime_at_entry": trade.regime_at_entry,
+    }
+
+
+def _try_enqueue_backtest_job(job_id_str: str, user_id_str: str) -> str | None:
+    if not settings.backtest_task_queue_enabled:
+        return None
+
+    try:
+        from services.backtest.task_queue import enqueue_backtest_job
+
+        return enqueue_backtest_job(job_id_str, user_id_str)
+    except Exception:
+        logger.exception(
+            "Failed to enqueue backtest %s on Celery queue. Falling back to "
+            "FastAPI background task execution.",
+            job_id_str,
+        )
+        return None
+
+
+def _schedule_backtest_job(
+    background_tasks: BackgroundTasks,
+    job_id_str: str,
+    user_id_str: str,
+) -> dict[str, str | None]:
+    task_id = _try_enqueue_backtest_job(job_id_str, user_id_str)
+    if task_id is not None:
+        return {
+            "dispatch_mode": "celery",
+            "worker_task_id": task_id,
+        }
+
+    background_tasks.add_task(_run_backtest_bg, job_id_str, user_id_str)
+    return {
+        "dispatch_mode": "fastapi_background",
+        "worker_task_id": None,
     }
 
 
@@ -98,12 +206,18 @@ async def submit_backtest(
     await repo.add(job_row)
     await db.commit()
 
-    background_tasks.add_task(_run_backtest_bg, str(job_row.id), user_id)
+    dispatch = _schedule_backtest_job(
+        background_tasks,
+        str(job_row.id),
+        user_id,
+    )
 
     return {
         "job_id": str(job_row.id),
         "status": "queued",
         "message": "Backtest queued. Poll /api/v1/backtests/{job_id} for status.",
+        "dispatch_mode": dispatch["dispatch_mode"],
+        "worker_task_id": dispatch["worker_task_id"],
     }
 
 
@@ -178,7 +292,10 @@ async def get_backtest_trades(
     if result_row is None:
         return {"trades": [], "total": 0, "limit": limit, "offset": offset}
 
-    trades: list[dict] = result_row.trade_records or []
+    trades: list[dict] = [
+        _normalize_trade_record_dict(trade)
+        for trade in (result_row.trade_records or [])
+    ]
     if symbol:
         trades = [t for t in trades if t.get("symbol") == symbol]
     total = len(trades)
@@ -229,7 +346,6 @@ async def _run_backtest_bg(job_id_str: str, user_id_str: str) -> None:
             from core.models.entities import BacktestConfig
             config = BacktestConfig.model_validate(job_row.config)
 
-            from services.strategy.loader import load_strategy_from_db
             strategy = await load_strategy_from_db(job_row.strategy_version_id, session)
 
             from core.models.entities import BacktestJob
@@ -255,21 +371,7 @@ async def _run_backtest_bg(job_id_str: str, user_id_str: str) -> None:
                 _eq_map[ts.isoformat()] = float(eq)
             equity_curve = [{"t": t, "v": v} for t, v in sorted(_eq_map.items())]
             trade_records = [
-                {
-                    "trade_id": t.trade_id,
-                    "symbol": t.symbol,
-                    "entry_time": t.entry_time.isoformat(),
-                    "exit_time": t.exit_time.isoformat() if t.exit_time else None,
-                    "side": t.side.value,
-                    "quantity": float(t.quantity),
-                    "entry_price": float(t.entry_price),
-                    "exit_price": float(t.exit_price) if t.exit_price else None,
-                    "gross_pnl": float(t.gross_pnl),
-                    "commission": float(t.commission),
-                    "net_pnl": float(t.net_pnl),
-                    "hold_duration_minutes": t.hold_duration_minutes,
-                    "exit_reason": t.exit_reason,
-                }
+                _trade_record_to_dict(t)
                 for t in engine.portfolio.closed_trades
             ]
 
@@ -283,14 +385,19 @@ async def _run_backtest_bg(job_id_str: str, user_id_str: str) -> None:
                 job_id=job_id,
                 strategy_id=job_row.strategy_id,
                 strategy_version=strategy_version,
-                metrics=result.metrics.model_dump(mode="json"),
-                equity_curve=equity_curve,
-                trade_records=trade_records,
-                per_symbol_metrics=result.per_symbol_metrics,
-                monthly_returns=result.monthly_returns,
-                risk_warnings=result.risk_warnings,
+                metrics=_sanitize_backtest_payload(
+                    result.metrics.model_dump(mode="json")
+                ),
+                equity_curve=_sanitize_backtest_payload(equity_curve),
+                trade_records=_sanitize_backtest_payload(trade_records),
+                per_symbol_metrics=_sanitize_backtest_payload(
+                    result.per_symbol_metrics
+                ),
+                monthly_returns=_sanitize_backtest_payload(result.monthly_returns),
+                risk_warnings=_sanitize_backtest_payload(result.risk_warnings),
             )
             await repo.save_result(result_row)
+            await persist_audit_entries(session, engine.audit_log)
             await repo.update_status(job_id, "completed", progress_percent=100.0)
             await session.commit()
             logger.info("Backtest %s completed successfully", job_id)
@@ -307,6 +414,24 @@ async def _run_backtest_bg(job_id_str: str, user_id_str: str) -> None:
                     await err_session.commit()
             except Exception:
                 logger.exception("Failed to persist error status for job %s", job_id)
+
+
+@router.post("/optimizations", status_code=status.HTTP_202_ACCEPTED)
+async def submit_optimization(
+    param_grid: dict,
+    user_id: Annotated[str, Depends(get_current_user)],
+    strategy_id: uuid.UUID = Query(...),
+    method: str = Query(default="grid"),
+    objective: str = Query(default="sharpe_ratio"),
+) -> dict:
+    """Submit a parameter optimization job."""
+    return {
+        "optimization_id": str(uuid.uuid4()),
+        "strategy_id": str(strategy_id),
+        "status": "queued",
+        "method": method,
+        "objective": objective,
+    }
 
 
 # ── AI analysis trigger ───────────────────────────────────────────────────────

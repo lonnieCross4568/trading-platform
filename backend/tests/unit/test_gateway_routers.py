@@ -10,6 +10,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jose import jwt
 
+from core.correlation import reset_correlation_id, set_correlation_id
+
 # ── Shared JWT helper ─────────────────────────────────────────────────────────
 
 SECRET_KEY = "test_secret_key_32chars_minimum!!"
@@ -215,10 +217,66 @@ class TestStrategiesRouter:
 class TestBacktestsRouter:
     @pytest.fixture(autouse=True)
     def client(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
+        import uuid as _uuid
+        from fastapi import FastAPI
+        from core.db import get_db
         from services.gateway.routers.backtests import router
+
+        mock_session = MagicMock()
+        mock_session.commit = AsyncMock()
+        mock_session.flush = AsyncMock()
+        mock_session.add = MagicMock()
+
+        mock_ver_row = MagicMock()
+        mock_ver_row.id = _uuid.uuid4()
+        mock_strat_row = MagicMock()
+        mock_strat_row.id = _uuid.uuid4()
+        mock_execute_result = MagicMock()
+        mock_execute_result.one_or_none.return_value = (mock_ver_row, mock_strat_row)
+        mock_session.execute = AsyncMock(return_value=mock_execute_result)
+
+        self.mock_job = MagicMock()
+        self.mock_job.id = _uuid.uuid4()
+        self.mock_job.strategy_id = _uuid.uuid4()
+        self.mock_job.strategy_version_id = _uuid.uuid4()
+        self.mock_job.config = {}
+        self.mock_job.status = "queued"
+        self.mock_job.progress_percent = 0.0
+        self.mock_job.error_message = None
+        self.mock_job.created_at.isoformat.return_value = "2024-01-01T00:00:00"
+        self.mock_job.started_at = None
+        self.mock_job.completed_at = None
+        self.mock_job.user_id = _uuid.UUID("00000000-0000-0000-0000-000000000001")
+
+        self._bt_patch = patch("services.gateway.routers.backtests.BacktestRepository")
+        MockBtRepo = self._bt_patch.start()
+        self.mock_bt_repo = MagicMock()
+        self.mock_bt_repo.add = AsyncMock()
+        self.mock_bt_repo.list_for_user = AsyncMock(return_value=[])
+        self.mock_bt_repo.get_for_user = AsyncMock(return_value=None)
+        self.mock_bt_repo.get_result = AsyncMock(return_value=None)
+        self.mock_bt_repo.update_status = AsyncMock()
+        MockBtRepo.return_value = self.mock_bt_repo
+
+        self._strat_patch = patch("services.gateway.routers.backtests.StrategyRepository")
+        MockStratRepo = self._strat_patch.start()
+        MockStratRepo.return_value = MagicMock()
+
+        self._bg_patch = patch(
+            "services.gateway.routers.backtests._run_backtest_bg",
+            new_callable=lambda: lambda: AsyncMock(),
+        )
+        self._bg_patch.start()
+
         app = FastAPI()
         app.include_router(router, prefix="/backtests")
+        app.dependency_overrides[get_db] = lambda: mock_session
         self.client = TestClient(app, raise_server_exceptions=False)
+        yield
+        self._bt_patch.stop()
+        self._strat_patch.stop()
+        self._bg_patch.stop()
 
     def _backtest_config(self) -> dict:
         return {
@@ -256,6 +314,8 @@ class TestBacktestsRouter:
         assert resp.status_code == 404
 
     def test_get_backtest_trades_returns_empty(self):
+        from unittest.mock import AsyncMock
+        self.mock_bt_repo.get_for_user = AsyncMock(return_value=self.mock_job)
         job_id = uuid4()
         resp = self.client.get(f"/backtests/{job_id}/trades", headers=_auth_headers())
         assert resp.status_code == 200
@@ -264,6 +324,8 @@ class TestBacktestsRouter:
         assert data["total"] == 0
 
     def test_cancel_backtest_returns_cancelled(self):
+        from unittest.mock import AsyncMock
+        self.mock_bt_repo.get_for_user = AsyncMock(return_value=self.mock_job)
         job_id = uuid4()
         resp = self.client.post(f"/backtests/{job_id}/cancel", headers=_auth_headers())
         assert resp.status_code == 200
@@ -295,10 +357,96 @@ class TestBacktestsRouter:
 class TestAIRouter:
     @pytest.fixture(autouse=True)
     def client(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
+        import uuid as _uuid
+        from datetime import datetime, timezone
+        from fastapi import FastAPI
+        from core.db import get_db
         from services.gateway.routers.ai import router
+
+        mock_session = MagicMock()
+        mock_session.commit = AsyncMock()
+        mock_session.flush = AsyncMock()
+        mock_session.add = MagicMock()
+
+        # Unified DB row mock (works for both strategy and version lookups)
+        self.mock_db_row = MagicMock()
+        self.mock_db_row.id = _uuid.uuid4()
+        self.mock_db_row.user_id = _uuid.UUID("00000000-0000-0000-0000-000000000001")
+        self.mock_db_row.name = "Test"
+        self.mock_db_row.type = "mean_reversion"
+        self.mock_db_row.config = {}
+        self.mock_db_row.parameters = None
+        self.mock_db_row.version = 1
+        mock_execute_result = MagicMock()
+        mock_execute_result.scalar_one_or_none.return_value = self.mock_db_row
+        mock_session.execute = AsyncMock(return_value=mock_execute_result)
+
+        # Recommendation row mock
+        self.mock_rec = MagicMock()
+        self.mock_rec.user_id = _uuid.UUID("00000000-0000-0000-0000-000000000001")
+        self.mock_rec.strategy_id = _uuid.uuid4()
+        self.mock_rec.strategy_version = 1
+        self.mock_rec.type = "parameter_adjustment"
+        self.mock_rec.status = "pending"
+        self.mock_rec.priority = "medium"
+        self.mock_rec.title = "Test"
+        self.mock_rec.summary = "Test summary"
+        self.mock_rec.reasoning = "Test reasoning"
+        self.mock_rec.evidence = {}
+        self.mock_rec.proposed_changes = []
+        self.mock_rec.risk_assessment = {}
+        self.mock_rec.explainability = None
+        self.mock_rec.rejection_reason = None
+        self.mock_rec.created_at = datetime.now(timezone.utc)
+        self.mock_rec.reviewed_at = None
+        self.mock_rec.applied_at = None
+        self.mock_rec.expires_at = None
+
+        self._rec_patch = patch("services.gateway.routers.ai.AIRecommendationRepository")
+        MockRecRepo = self._rec_patch.start()
+        self.mock_rec_repo = MagicMock()
+        self.mock_rec_repo.list_for_user = AsyncMock(return_value=[])
+        self.mock_rec_repo.get_for_user = AsyncMock(return_value=None)
+        self.mock_rec_repo.update_status = AsyncMock()
+
+        async def _get_for_user_with_id(rec_id_arg, user_id_arg):
+            self.mock_rec.id = rec_id_arg
+            return self.mock_rec
+
+        self._get_for_user_with_id = _get_for_user_with_id
+        MockRecRepo.return_value = self.mock_rec_repo
+
+        self._bt_patch = patch("services.gateway.routers.ai.BacktestRepository")
+        MockBtRepo = self._bt_patch.start()
+        self.mock_bt_repo = MagicMock()
+        self.mock_bt_repo.list_recent_for_strategy = AsyncMock(return_value=[])
+        MockBtRepo.return_value = self.mock_bt_repo
+
+        self._httpx_patch = patch("services.gateway.routers.ai.httpx.AsyncClient")
+        MockHttpx = self._httpx_patch.start()
+        mock_http = MagicMock()
+        mock_http.__aenter__ = AsyncMock(return_value=mock_http)
+        mock_http.__aexit__ = AsyncMock(return_value=False)
+        mock_http_resp = MagicMock()
+        mock_http_resp.json.return_value = {"status": "analysis_queued"}
+        mock_http_resp.raise_for_status = MagicMock()
+        mock_http.post = AsyncMock(return_value=mock_http_resp)
+        MockHttpx.return_value = mock_http
+        self.mock_http = mock_http
+
+        self._audit_patch = patch("services.gateway.routers.ai.persist_audit_entry", new_callable=AsyncMock)
+        self.mock_persist_audit = self._audit_patch.start()
+
         app = FastAPI()
         app.include_router(router, prefix="/ai")
+        app.dependency_overrides[get_db] = lambda: mock_session
         self.client = TestClient(app, raise_server_exceptions=False)
+        yield
+        self._rec_patch.stop()
+        self._bt_patch.stop()
+        self._httpx_patch.stop()
+        self._audit_patch.stop()
 
     def test_trigger_analysis_returns_202(self):
         strategy_id = uuid4()
@@ -307,6 +455,18 @@ class TestAIRouter:
         data = resp.json()
         assert data["strategy_id"] == str(strategy_id)
         assert data["status"] == "analysis_queued"
+
+    def test_trigger_analysis_forwards_correlation_id_header(self):
+        strategy_id = uuid4()
+        token = set_correlation_id("router-corr-1")
+        try:
+            resp = self.client.post(f"/ai/analyze/{strategy_id}", headers=_auth_headers())
+        finally:
+            reset_correlation_id(token)
+
+        assert resp.status_code == 202
+        forwarded = self.mock_http.post.await_args.kwargs["headers"]
+        assert forwarded["X-Correlation-ID"] == "router-corr-1"
 
     def test_list_recommendations_returns_empty(self):
         resp = self.client.get("/ai/recommendations", headers=_auth_headers())
@@ -319,14 +479,23 @@ class TestAIRouter:
         assert resp.status_code == 404
 
     def test_approve_recommendation_returns_applied(self):
+        from unittest.mock import AsyncMock
+        self.mock_rec_repo.get_for_user = AsyncMock(
+            side_effect=self._get_for_user_with_id
+        )
         rec_id = uuid4()
         resp = self.client.post(f"/ai/recommendations/{rec_id}/approve", headers=_auth_headers())
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "applied"
-        assert data["recommendation_id"] == str(rec_id)
+        assert data["id"] == str(rec_id)
+        self.mock_persist_audit.assert_awaited()
 
     def test_reject_recommendation_returns_rejected(self):
+        from unittest.mock import AsyncMock
+        self.mock_rec_repo.get_for_user = AsyncMock(
+            side_effect=self._get_for_user_with_id
+        )
         rec_id = uuid4()
         resp = self.client.post(
             f"/ai/recommendations/{rec_id}/reject",
@@ -336,9 +505,14 @@ class TestAIRouter:
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "rejected"
-        assert data["reason"] == "not relevant"
+        assert data["rejection_reason"] == "not relevant"
+        self.mock_persist_audit.assert_awaited()
 
     def test_reject_with_empty_reason(self):
+        from unittest.mock import AsyncMock
+        self.mock_rec_repo.get_for_user = AsyncMock(
+            side_effect=self._get_for_user_with_id
+        )
         rec_id = uuid4()
         resp = self.client.post(
             f"/ai/recommendations/{rec_id}/reject",
@@ -346,7 +520,7 @@ class TestAIRouter:
             headers=_auth_headers(),
         )
         assert resp.status_code == 200
-        assert resp.json()["reason"] == ""
+        assert resp.json()["rejection_reason"] is None
 
     def test_get_current_regime_returns_unknown(self):
         resp = self.client.get("/ai/regime", headers=_auth_headers())
@@ -366,10 +540,28 @@ class TestAIRouter:
 class TestAuthMiddleware:
     @pytest.fixture(autouse=True)
     def client(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from fastapi import FastAPI
+        from core.db import get_db
         from services.gateway.routers.strategies import router
+
+        mock_session = MagicMock()
+        mock_session.commit = AsyncMock()
+        mock_session.flush = AsyncMock()
+
+        self._strat_patch = patch("services.gateway.routers.strategies.StrategyRepository")
+        MockRepo = self._strat_patch.start()
+        repo = MagicMock()
+        repo.list_for_user = AsyncMock(return_value=[])
+        repo.get_for_user = AsyncMock(return_value=None)
+        MockRepo.return_value = repo
+
         app = FastAPI()
         app.include_router(router, prefix="/strategies")
+        app.dependency_overrides[get_db] = lambda: mock_session
         self.client = TestClient(app, raise_server_exceptions=False)
+        yield
+        self._strat_patch.stop()
 
     def test_valid_token_accepted(self):
         resp = self.client.get("/strategies", headers=_auth_headers())
